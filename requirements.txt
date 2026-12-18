@@ -3,3 +3,5 @@ tgcrypto
 aria2p
 aiohttp
 uvloop
+motor
+dnspython
