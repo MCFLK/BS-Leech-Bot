@@ -21,6 +21,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 import filelink
 import convert
+import filesearch
 
 # ───────────────────────── CONFIG ─────────────────────────
 API_ID = int(os.environ["API_ID"])
@@ -145,7 +146,8 @@ START_TEXT = (
     "Mama Magnet leech + File-to-Link bot.\n\n"
     "🧲 `/leech magnet:?xt=...` - magnet download & upload\n"
     "🔗 File ekakata reply karala `/genlink` - download + stream + player page\n"
-    "🎞 Video ekakata reply karala `/changeformat` - MP4 ekata convert"
+    "🎞 Video ekakata reply karala `/changeformat` - MP4 ekata convert\n"
+    "🔎 Film eke nama type karanna - search karanawa"
 )
 
 
@@ -487,11 +489,13 @@ async def main():
     await wait_for_aria()
     await app.start()
     await filelink.prepare(app)
+    await filesearch.prepare(app)
 
     web_app = web.Application()
     web_app.router.add_get("/", health)
     filelink.register(app, web_app, authorized)
     convert.register(app, authorized, QUEUE, DL_DIR)
+    filesearch.register(app)
 
     runner = web.AppRunner(web_app, handler_cancellation=True)  # stop fetching when the viewer leaves
     await runner.setup()
