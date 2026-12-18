@@ -7,6 +7,12 @@ import uuid
 import shutil
 import asyncio
 
+try:                      # faster event loop; must be installed before pyrogram is imported
+    import uvloop
+    uvloop.install()
+except Exception:
+    pass
+
 import aria2p
 from aiohttp import web
 from pyrogram import Client, filters, idle
@@ -137,7 +143,7 @@ START_TEXT = (
     "👋 **Hello {name}!**\n\n"
     "Mama Magnet leech + File-to-Link bot.\n\n"
     "🧲 `/leech magnet:?xt=...` - magnet download & upload\n"
-    "🔗 File ekakata reply karala `/genlink` - direct link\n"
+    "🔗 File ekakata reply karala `/genlink` - download + stream + player page\n"
     "🎞 Video ekakata reply karala `/changeformat` - MP4 ekata convert"
 )
 
@@ -486,7 +492,7 @@ async def main():
     filelink.register(app, web_app, authorized)
     convert.register(app, authorized, QUEUE, DL_DIR)
 
-    runner = web.AppRunner(web_app)
+    runner = web.AppRunner(web_app, handler_cancellation=True)  # stop fetching when the viewer leaves
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8000))).start()
     print("Bot started")
