@@ -17,3 +17,21 @@ Optional env vars
 | EXTRA_BOT_TOKENS | - | comma-separated helper bot tokens (each must be admin of BIN_CHANNEL) |
 | DATA_SAVER | 0 | 1 = enable server-side 480p/360p/240p re-encode (needs CPU) |
 | DATA_SAVER_MAX | 1 | simultaneous transcodes |
+
+## Film search (filesearch.py)
+Anything posted/forwarded to `BIN_CHANNEL` (the bot must be admin) is indexed. Type a name in PM or a group to search.
+Result buttons open `https://t.me/<bot>?start=f_<id>` -> force-join check -> file is sent to PM and deleted after `DELETE_AFTER` s.
+
+| name | default | meaning |
+|---|---|---|
+| MONGO_URI | required | MongoDB connection string (Atlas free tier works) |
+| MONGO_DB | filmbot | database name |
+| FORCE_SUB | - | comma-separated channel ids users must join, e.g. `-1001234,-1005678` (bot must be admin there) |
+| FORCE_SUB_LINKS | - | optional invite links, same order as FORCE_SUB |
+| JOIN_IMAGE | - | optional https image URL shown on the join screen |
+| DELETE_AFTER | 120 | seconds before delivered files are deleted |
+| PAGE_SIZE | 10 | results per page |
+| ANTHROPIC_API_KEY | - | optional: Claude helps with badly misspelled searches |
+| ANTHROPIC_MODEL | claude-haiku-5-5 | model used for that |
+
+In groups, disable the bot's privacy mode in @BotFather (`/setprivacy` -> Disable) so it can read search messages.
