@@ -42,6 +42,7 @@ HLS_EXT = (".mp4", ".m4v", ".mov")
 PLAN_CACHE = int(os.environ.get("PLAN_CACHE", "4"))
 
 STREAMER = None
+INDEX_HOOK = None                 # set by filesearch: indexes files copied by /genlink
 DURATIONS = {}
 PLANS = {}                        # mid -> hlspack.Package | Exception  (small LRU)
 
@@ -90,6 +91,8 @@ def register(app, web_app, authorized):
                 f"❌ Storage channel ekata copy karanna beri una:\n`{e}`\n"
                 "Bot eka channel eke **admin** da kiyala balanna.")
 
+        if INDEX_HOOK:
+            await INDEX_HOOK(sent)
         mid = sent.id
         name = media.file_name or f"file_{mid}"
         L = links(mid, name)
