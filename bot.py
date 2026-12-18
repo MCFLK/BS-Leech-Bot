@@ -7,9 +7,10 @@ import uuid
 import shutil
 import asyncio
 
-try:                      # faster event loop; must be installed before pyrogram is imported
+try:                      # faster event loop; must be set up before pyrogram is imported
     import uvloop
-    uvloop.install()
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    asyncio.set_event_loop(asyncio.new_event_loop())   # newer uvloop no longer auto-creates one
 except Exception:
     pass
 
