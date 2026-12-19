@@ -56,6 +56,7 @@ JOIN_URLS = {}            # channel id -> invite url
 SESS = {}                 # search id -> session
 _http = None
 _sync_lock = asyncio.Lock()
+_hint = {"shown": False}
 _catalog = {"t": 0, "titles": []}
 
 
@@ -171,8 +172,10 @@ async def sync_channel(progress=None, full=False):
         top, found, empty, cur = last, 0, 0, last + 1
         try:
             await APP.get_chat(BIN_CHANNEL)          # make sure the channel peer is cached
-        except Exception:
-            pass
+        except Exception as e:
+            raise RuntimeError(
+                f"cannot open BIN_CHANNEL ({e}). Set BIN_CHANNEL_HASH: post any file in the channel, "
+                "send /bininfo to the bot, put the number in the BIN_CHANNEL_HASH env variable, redeploy.")
         while True:
             ids = list(range(cur, cur + 200))
             try:
@@ -210,17 +213,26 @@ async def sync_channel(progress=None, full=False):
 async def auto_sync():
     await asyncio.sleep(5)
     while True:
+        wait = SYNC_EVERY
         try:
             n = await sync_channel()
             if n:
                 print(f"[sync] indexed {n} files")
         except Exception as e:
             print("[sync]", e)
-        await asyncio.sleep(SYNC_EVERY)
+            wait = max(SYNC_EVERY, 120)          # don't spam the log while the channel is unreachable
+        await asyncio.sleep(wait)
 
 
 async def on_channel_post(_, m):
     await index_message(m)
+    if not filelink.BIN_HASH and not _hint["shown"]:
+        try:
+            peer = await APP.storage.get_peer_by_id(BIN_CHANNEL)
+            _hint["shown"] = True
+            print(f"[filesearch] >>> set env BIN_CHANNEL_HASH={peer.access_hash} (then redeploy) <<<")
+        except Exception:
+            pass
     m.stop_propagation()
 
 
@@ -596,6 +608,21 @@ async def _indexall(m):
         return await status.edit_text(f"❌ Can't read the channel: {e}\n\nMake sure the bot is an admin of BIN_CHANNEL.")
     total = await DB.files.count_documents({})
     await status.edit_text(f"✅ Done. Indexed **{found}** files.\n📚 Total in library: **{total}**")
+
+
+async def sweeper():
+    """Deletes due messages; survives restarts because jobs live in MongoDB."""
+    while True:
+        try:
+            async for job in DB.deletes.find({"at": {"$lte": time.time()}}).limit(50):
+                try:
+                    await APP.delete_messages(job["chat_id"], job["ids"])
+                except Exception:
+                    pass
+                await DB.deletes.delete_one({"_id": job["_id"]})
+        except Exception as e:
+            print("[sweeper]", e)
+        await asyncio.sleep(10)
 
 
 # ───────────────────────── setup ─────────────────────────
