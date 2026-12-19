@@ -16,13 +16,15 @@ import time
 import uuid
 import asyncio
 import difflib
+import datetime
 from html import escape
 
 import aiohttp
+from pymongo import UpdateOne
 from motor.motor_asyncio import AsyncIOMotorClient
 from pyrogram import filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
-from pyrogram.errors import UserNotParticipant
+from pyrogram.errors import FloodWait, UserNotParticipant
 from pyrogram.handlers import MessageHandler, CallbackQueryHandler
 
 import filelink
@@ -38,6 +40,7 @@ FORCE_SUB = [int(x) for x in os.environ.get("FORCE_SUB", "").replace(" ", "").sp
 FORCE_SUB_LINKS = [x.strip() for x in os.environ.get("FORCE_SUB_LINKS", "").split(",") if x.strip()]
 JOIN_IMAGE = os.environ.get("JOIN_IMAGE", "")          # optional https URL of the join banner
 
+SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "30"))             # seconds between channel syncs
 DELETE_AFTER = int(os.environ.get("DELETE_AFTER", "120"))     # seconds
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "10"))
 MAX_RESULTS = 500
@@ -46,11 +49,13 @@ ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")       # optional "AI" ty
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 
 APP = None
+AUTH = lambda uid: False      # owner check, injected from bot.py
 BOT_USERNAME = ""
 DB = None
 JOIN_URLS = {}            # channel id -> invite url
 SESS = {}                 # search id -> session
 _http = None
+_sync_lock = asyncio.Lock()
 _catalog = {"t": 0, "titles": []}
 
 
@@ -128,18 +133,90 @@ def btn(text, **kw):
 
 
 # ───────────────────────── indexing ─────────────────────────
-async def index_message(msg):
+def doc_fields(msg):
     media = msg.video or msg.document or msg.audio
-    if not media or not BIN_CHANNEL or msg.chat.id != BIN_CHANNEL:
-        return
+    if not media:
+        return None
     first_line = (msg.caption or "").strip().splitlines()[:1]
     name = getattr(media, "file_name", None) or (first_line[0] if first_line else f"file_{msg.id}")
-    await DB.files.update_one(
-        {"_id": msg.id},
-        {"$set": {"name": name, "title": norm(name), "base": base_title(name),
-                  "size": media.file_size or 0, "added": time.time()}},
-        upsert=True)
-    _catalog["t"] = 0   # refresh fuzzy catalog
+    return {"name": name, "title": norm(name), "base": base_title(name), "size": media.file_size or 0}
+
+
+async def index_message(msg):
+    """Instant indexing of one message (realtime channel post, or a file copied by /genlink)."""
+    try:
+        if not BIN_CHANNEL or msg.chat.id != BIN_CHANNEL:
+            return False
+        f = doc_fields(msg)
+        if not f:
+            return False
+        await DB.files.update_one({"_id": msg.id}, {"$set": {**f, "added": time.time()}}, upsert=True)
+        _catalog["t"] = 0
+        return True
+    except Exception as e:
+        print("[index] failed:", e)
+        return False
+
+
+async def sync_channel(progress=None, full=False):
+    """
+    Safety net that makes indexing fully automatic: walks the channel by message id, starting after the
+    last id it has already scanned, and bulk-indexes every video/document it finds. The first run scans
+    the whole channel (old files), later runs only pick up what is new - even 2-3k files posted at once.
+    """
+    async with _sync_lock:
+        meta = await DB.meta.find_one({"_id": "scan"}) or {}
+        last = 0 if full else meta.get("last", 0)
+        max_empty = 3 if last == 0 else 1
+        top, found, empty, cur = last, 0, 0, last + 1
+        try:
+            await APP.get_chat(BIN_CHANNEL)          # make sure the channel peer is cached
+        except Exception:
+            pass
+        while True:
+            ids = list(range(cur, cur + 200))
+            try:
+                msgs = await APP.get_messages(BIN_CHANNEL, ids)
+            except FloodWait as e:
+                await asyncio.sleep(e.value + 1)
+                continue
+            ops, present = [], 0
+            for msg in msgs:
+                if not msg or msg.empty:
+                    continue
+                present += 1
+                top = max(top, msg.id)
+                f = doc_fields(msg)
+                if f:
+                    ops.append(UpdateOne({"_id": msg.id}, {"$set": {**f, "added": time.time()}}, upsert=True))
+            if ops:
+                await DB.files.bulk_write(ops, ordered=False)
+                found += len(ops)
+            if present == 0:
+                empty += 1
+                if empty >= max_empty:
+                    break
+            else:
+                empty = 0
+            cur += 200
+            if progress:
+                await progress(top, found)
+        await DB.meta.update_one({"_id": "scan"}, {"$set": {"last": top}}, upsert=True)
+        if found:
+            _catalog["t"] = 0
+        return found
+
+
+async def auto_sync():
+    await asyncio.sleep(5)
+    while True:
+        try:
+            n = await sync_channel()
+            if n:
+                print(f"[sync] indexed {n} files")
+        except Exception as e:
+            print("[sync]", e)
+        await asyncio.sleep(SYNC_EVERY)
 
 
 async def on_channel_post(_, m):
@@ -199,6 +276,10 @@ async def suggest(q):
     return out
 
 
+def pretty(name):
+    return re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm|ts)$", "", name, flags=re.I)
+
+
 def results_view(sid, page):
     s = SESS[sid]
     items = s["items"]
@@ -206,20 +287,47 @@ def results_view(sid, page):
     page = max(0, min(page, pages - 1))
     chunk = items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
 
-    text = (f"🔎 <b>RESULTS FOUND:</b> {escape(s['q'])}\n\n"
-            "Tap a title to get the film in PM 📩\n"
-            "Or tap <b>Generate Links</b> for download / stream / watch links.")
-    rows = [[btn(f"{hsize(size)} - {name}"[:60],
-                 url=f"https://t.me/{BOT_USERNAME}?start=f_{mid}")] for mid, name, size in chunk]
-    rows.append([btn("🔗 Generate Links", callback_data=f"gl:{sid}:{page}", style="primary")])
-    nav = []
-    if page > 0:
-        nav.append(btn("⏪ BACK", callback_data=f"pg:{sid}:{page - 1}"))
-    nav.append(btn(f"🗓 {page + 1} / {pages}", callback_data="noop"))
-    if page < pages - 1:
-        nav.append(btn("NEXT ⏩", callback_data=f"pg:{sid}:{page + 1}"))
-    rows.append(nav)
+    text = (f"🎬 <b>{len(items)}</b> result(s) for <b>{escape(s['q'])}</b>\n"
+            f"📄 Page <b>{page + 1}</b> of <b>{pages}</b>\n\n"
+            "🟢 Tap a film to get it in PM 📩\n"
+            "🔵 Tap <b>Generate Links</b> for download / stream / watch links")
+    # films = green, controls = blue, close = red
+    rows = [[btn(f"🎞 {hsize(size)} · {pretty(name)}"[:60],
+                 url=f"https://t.me/{BOT_USERNAME}?start=f_{mid}", style="success")]
+            for mid, name, size in chunk]
+    rows.append([btn("🔗 Generate Links", callback_data=f"gl:{sid}:{page}", style="primary"),
+                 btn("✖ Close", callback_data=f"sx:{sid}", style="danger")])
+    rows.append([
+        btn("⏪ Previous", callback_data=f"pg:{sid}:{page - 1}" if page > 0 else "edge:first", style="primary"),
+        btn(f"📄 {page + 1} / {pages}", callback_data=f"noop:{page + 1}:{pages}", style="primary"),
+        btn("Next ⏩", callback_data=f"pg:{sid}:{page + 1}" if page < pages - 1 else "edge:last", style="primary"),
+    ])
     return text, {"inline_keyboard": rows}
+
+
+async def save_sess(sid):
+    """Keep sessions in MongoDB too, so paging still works after a restart/redeploy."""
+    s = SESS[sid]
+    try:
+        await DB.sessions.replace_one(
+            {"_id": sid},
+            {"q": s["q"], "uid": s["uid"], "sug": s.get("sug"), "at": datetime.datetime.utcnow()},
+            upsert=True)
+    except Exception as e:
+        print("[sess]", e)
+
+
+async def load_sess(sid):
+    d = await DB.sessions.find_one({"_id": sid})
+    if not d:
+        return None
+    s = {"q": d["q"], "uid": d["uid"], "t": time.time()}
+    if d.get("sug"):
+        s["sug"] = d["sug"]
+    else:
+        s["items"] = await find(d["q"])
+    SESS[sid] = s
+    return s
 
 
 async def on_text(_, m):
@@ -234,6 +342,7 @@ async def on_text(_, m):
     if items:
         sid = new_sid()
         SESS[sid] = {"q": q, "items": items, "uid": m.from_user.id, "t": time.time()}
+        await save_sess(sid)
         text, kb = results_view(sid, 0)
         await api_styled("sendMessage", chat_id=m.chat.id, text=text, parse_mode="HTML",
                          reply_markup=kb,
@@ -247,7 +356,8 @@ async def on_text(_, m):
         return
     sid = new_sid()
     SESS[sid] = {"q": q, "sug": sug, "uid": m.from_user.id, "t": time.time()}
-    rows = [[btn(f"🔍 {t.title()}", callback_data=f"sg:{sid}:{i}")] for i, t in enumerate(sug)]
+    await save_sess(sid)
+    rows = [[btn(f"🔍 {t.title()}", callback_data=f"sg:{sid}:{i}", style="success")] for i, t in enumerate(sug)]
     rows.append([btn("❌ Cancel", callback_data=f"sx:{sid}", style="danger")])
     await api_styled(
         "sendMessage", chat_id=m.chat.id, parse_mode="HTML",
@@ -258,22 +368,77 @@ async def on_text(_, m):
 
 
 # ───────────────────────── callbacks ─────────────────────────
+def link_blocks(entries, title):
+    """Builds link messages that each stay under Telegram's 4096-char limit."""
+    out, cur = [], f"🔗 <b>{title}</b>\n\n"
+    for i, (fid, name, size) in enumerate(entries, 1):
+        deep = f"https://t.me/{BOT_USERNAME}?start=f_{fid}"
+        block = f"{i}. <b>{escape(pretty(name))}</b> ({hsize(size)})\n📩 <a href=\"{deep}\">Get file</a>"
+        if BASE_URL:
+            L = filelink.links(fid, name)
+            block += (f" · ▶️ <a href=\"{escape(L['watch'])}\">Watch</a>"
+                      f" · ⬇️ <a href=\"{escape(L['dl'])}\">Download</a>")
+        block += "\n\n"
+        if len(cur) + len(block) > 3800:
+            out.append(cur)
+            cur = ""
+        cur += block
+    out.append(cur)
+    return out
+
+
 async def on_cb(_, q):
+    try:
+        await _cb(q)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        try:
+            await q.answer("Something went wrong. Please try again.", show_alert=True)
+        except Exception:
+            pass
+    q.stop_propagation()          # raises StopPropagation, so it must be the last statement
+
+
+async def _cb(q):
     d = q.data or ""
-    if d == "noop":
-        await q.answer()
-        return q.stop_propagation()
     kind, _, rest = d.partition(":")
     parts = rest.split(":")
-    sid = parts[0]
-    s = SESS.get(sid)
-    if not s:
-        await q.answer("This search expired. Please search again.", show_alert=True)
-        return q.stop_propagation()
-    if q.from_user.id != s["uid"]:
-        await q.answer("This is not your search 🙂", show_alert=True)
-        return q.stop_propagation()
 
+    if kind == "noop":
+        return await q.answer(f"Page {parts[0]} of {parts[1]}" if len(parts) > 1 else "")
+    if kind == "edge":
+        return await q.answer("You're on the first page." if parts[0] == "first" else "You're on the last page.")
+
+    if kind == "fl":                         # Generate Links under a delivered file (PM)
+        fid = int(parts[0])
+        doc = await DB.files.find_one({"_id": fid})
+        if not doc:
+            return await q.answer("File no longer available.", show_alert=True)
+        payload = dict(chat_id=q.message.chat.id, parse_mode="HTML",
+                       text=link_blocks([(fid, doc["name"], doc.get("size", 0))], "Links for this film")[0],
+                       link_preview_options={"is_disabled": True},
+                       reply_parameters={"message_id": q.message.id, "allow_sending_without_reply": True})
+        if BASE_URL.startswith("https"):
+            L = filelink.links(fid, doc["name"])
+            payload["reply_markup"] = {"inline_keyboard": [[btn("▶️ Watch", url=L["watch"], style="success"),
+                                                            btn("⬇️ Download", url=L["dl"], style="primary")]]}
+        r = await api_styled("sendMessage", **payload)
+        if not r.get("ok") and "reply_markup" in payload:          # bad button URL -> send plain links
+            payload.pop("reply_markup")
+            r = await bot_api("sendMessage", **payload)
+        if not r.get("ok"):
+            return await q.answer("❌ " + str(r.get("description", "failed"))[:150], show_alert=True)
+        await DB.deletes.insert_one({"chat_id": q.message.chat.id, "ids": [r["result"]["message_id"]],
+                                     "at": time.time() + DELETE_AFTER})
+        return await q.answer("Links generated ✅")
+
+    sid = parts[0]
+    s = SESS.get(sid) or await load_sess(sid)
+    if not s:
+        return await q.answer("This search expired. Please search again.", show_alert=True)
+    if q.from_user.id != s["uid"]:
+        return await q.answer("This is not your search 🙂", show_alert=True)
     chat_id, mid = q.message.chat.id, q.message.id
 
     if kind == "pg":
@@ -286,13 +451,14 @@ async def on_cb(_, q):
         term = s["sug"][int(parts[1])]
         items = await find(term)
         if not items:
-            await q.answer("No files for that title yet.", show_alert=True)
-        else:
-            s.update({"q": term.title(), "items": items, "t": time.time()})
-            text, kb = results_view(sid, 0)
-            await api_styled("editMessageText", chat_id=chat_id, message_id=mid, text=text,
-                             parse_mode="HTML", reply_markup=kb)
-            await q.answer()
+            return await q.answer("No files for that title yet.", show_alert=True)
+        s.update({"q": term.title(), "items": items, "t": time.time()})
+        s.pop("sug", None)
+        await save_sess(sid)
+        text, kb = results_view(sid, 0)
+        await api_styled("editMessageText", chat_id=chat_id, message_id=mid, text=text,
+                         parse_mode="HTML", reply_markup=kb)
+        await q.answer()
 
     elif kind == "sx":
         SESS.pop(sid, None)
@@ -302,21 +468,16 @@ async def on_cb(_, q):
     elif kind == "gl":                      # Generate Links for the current page
         page = int(parts[1])
         chunk = s["items"][page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-        lines = [f"🔗 <b>Links for:</b> {escape(s['q'])}\n"]
-        for i, (fid, name, size) in enumerate(chunk, 1):
-            L = filelink.links(fid, name)
-            deep = f"https://t.me/{BOT_USERNAME}?start=f_{fid}"
-            lines.append(f"{i}. <b>{escape(name)}</b> ({hsize(size)})\n"
-                         f"📩 <a href=\"{deep}\">Get file</a>"
-                         + (f" · ▶️ <a href=\"{escape(L['watch'])}\">Watch</a>"
-                            f" · ⬇️ <a href=\"{escape(L['dl'])}\">Download</a>" if BASE_URL else "")
-                         + "\n")
-        await bot_api("sendMessage", chat_id=chat_id, parse_mode="HTML",
-                      text="\n".join(lines)[:4000],
-                      link_preview_options={"is_disabled": True},
-                      reply_parameters={"message_id": mid, "allow_sending_without_reply": True})
+        err = None
+        for part in link_blocks(chunk, f"Links · {escape(s['q'])} · page {page + 1}"):
+            r = await bot_api("sendMessage", chat_id=chat_id, parse_mode="HTML", text=part,
+                              link_preview_options={"is_disabled": True},
+                              reply_parameters={"message_id": mid, "allow_sending_without_reply": True})
+            if not r.get("ok"):
+                err = r.get("description", "failed")
+        if err:
+            return await q.answer("❌ " + str(err)[:150], show_alert=True)
         await q.answer("Links generated ✅")
-    q.stop_propagation()
 
 
 # ───────────────────────── force join + delivery ─────────────────────────
@@ -357,50 +518,99 @@ async def send_join_gate(m, fid):
 
 
 async def on_start_file(_, m):
-    if not m.from_user:
-        return
-    fid = int(m.command[1][2:]) if m.command[1][2:].isdigit() else 0
+    if m.from_user:
+        await _deliver(m)
+    m.stop_propagation()          # raises StopPropagation, so it must be the last statement
+
+
+async def _deliver(m):
+    try:
+        fid = int(m.command[1][2:]) if m.command[1][2:].isdigit() else 0
+        if FORCE_SUB and await missing_channels(m.from_user.id):
+            return await send_join_gate(m, fid)
+
+        doc = await DB.files.find_one({"_id": fid})
+        if not doc:
+            return await m.reply_text("❌ That file is no longer available.")
+
+        mins = max(1, round(DELETE_AFTER / 60))
+        caption = (f"🎬 {pretty(doc['name'])}\n📦 {hsize(doc['size'])}\n\n"
+                   f"⏳ Deleted in {mins} min - forward or save it now.")
+        r = await api_styled(
+            "copyMessage", chat_id=m.chat.id, from_chat_id=BIN_CHANNEL, message_id=fid, caption=caption[:1000],
+            reply_markup={"inline_keyboard": [[btn("🔗 Generate Links", callback_data=f"fl:{fid}", style="primary")]]})
+        if not r.get("ok"):
+            desc = r.get("description", "copyMessage failed")
+            if "not found" in desc.lower():            # file was deleted from the channel
+                await DB.files.delete_one({"_id": fid})
+                return await m.reply_text("❌ That file was removed from the library.")
+            raise RuntimeError(desc)
+
+        ids = [r["result"]["message_id"], m.id]
+        n = await bot_api("sendMessage", chat_id=m.chat.id,
+                          text=f"⏳ This file will be deleted in {mins} minute(s). Forward or save it now.")
+        if n.get("ok"):
+            ids.append(n["result"]["message_id"])
+        await DB.deletes.insert_one({"chat_id": m.chat.id, "ids": ids, "at": time.time() + DELETE_AFTER})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        await m.reply_text(f"❌ Could not send the file:\n`{e}`\n\n"
+                           "Owner: make sure the bot is an admin of the file channel (BIN_CHANNEL) "
+                           "and that BIN_CHANNEL is the correct -100… id.")
+
+
+# ───────────────────────── owner commands ─────────────────────────
+async def cmd_count(_, m):
+    if m.from_user and AUTH(m.from_user.id):
+        await _count(m)
     m.stop_propagation()
-    if FORCE_SUB and await missing_channels(m.from_user.id):
-        return await send_join_gate(m, fid)
-
-    doc = await DB.files.find_one({"_id": fid})
-    if not doc:
-        return await m.reply_text("❌ That file is no longer available.")
-
-    mins = max(1, round(DELETE_AFTER / 60))
-    sent = await APP.copy_message(
-        m.chat.id, BIN_CHANNEL, fid, parse_mode=ParseMode.DISABLED,
-        caption=f"🎬 {doc['name']}\n📦 {hsize(doc['size'])}\n\n⏳ Deleted in {mins} min - forward or save it now.")
-    note = await m.reply_text(f"⏳ This file will be deleted in {mins} minute(s). Forward or save it now.")
-    await DB.deletes.insert_one({"chat_id": m.chat.id, "ids": [sent.id, note.id, m.id],
-                                 "at": time.time() + DELETE_AFTER})
 
 
-async def sweeper():
-    """Deletes due messages; survives restarts because jobs live in MongoDB."""
-    while True:
-        try:
-            async for job in DB.deletes.find({"at": {"$lte": time.time()}}).limit(50):
-                try:
-                    await APP.delete_messages(job["chat_id"], job["ids"])
-                except Exception:
-                    pass
-                await DB.deletes.delete_one({"_id": job["_id"]})
-        except Exception as e:
-            print("[sweeper]", e)
-        await asyncio.sleep(10)
+async def _count(m):
+    n = await DB.files.count_documents({})
+    await m.reply_text(f"📚 Indexed files: **{n}**\n📄 Pages of {PAGE_SIZE}: **{math.ceil(n / PAGE_SIZE)}**")
+
+
+async def cmd_indexall(_, m):
+    """Optional manual full rescan (indexing is already automatic)."""
+    if m.from_user and AUTH(m.from_user.id):
+        await _indexall(m)
+    m.stop_propagation()
+
+
+async def _indexall(m):
+    status = await m.reply_text("⏳ Re-scanning the whole file channel…")
+    state = {"n": 0}
+
+    async def progress(top, found):
+        state["n"] += 1
+        if state["n"] % 5 == 0:
+            try:
+                await status.edit_text(f"⏳ Scanned up to message {top} · {found} files indexed…")
+            except Exception:
+                pass
+    try:
+        found = await sync_channel(progress=progress, full=True)
+    except Exception as e:
+        return await status.edit_text(f"❌ Can't read the channel: {e}\n\nMake sure the bot is an admin of BIN_CHANNEL.")
+    total = await DB.files.count_documents({})
+    await status.edit_text(f"✅ Done. Indexed **{found}** files.\n📚 Total in library: **{total}**")
 
 
 # ───────────────────────── setup ─────────────────────────
-def register(app):
-    global APP
+def register(app, authorized=None):
+    global APP, AUTH
     APP = app
+    if authorized:
+        AUTH = authorized
     start_file = filters.create(
         lambda _, __, m: bool(m.command) and len(m.command) > 1 and m.command[1].startswith("f_"))
     # group -1 runs before the handlers in bot.py; stop_propagation() keeps them out of the way
     app.add_handler(MessageHandler(on_start_file, filters.command("start") & filters.private & start_file), group=-1)
-    app.add_handler(CallbackQueryHandler(on_cb, filters.regex(r"^(pg|gl|sg|sx|noop)")), group=-1)
+    app.add_handler(MessageHandler(cmd_count, filters.command("count")), group=-1)
+    app.add_handler(MessageHandler(cmd_indexall, filters.command("indexall")), group=-1)
+    app.add_handler(CallbackQueryHandler(on_cb, filters.regex(r"^(pg|gl|sg|sx|fl|noop|edge)")), group=-1)
     app.add_handler(MessageHandler(on_channel_post,
                                    filters.chat(BIN_CHANNEL) & (filters.video | filters.document | filters.audio)),
                     group=-1)
@@ -411,11 +621,13 @@ def register(app):
 
 
 async def prepare(app):
-    global BOT_USERNAME, DB
+    global BOT_USERNAME, DB, APP
+    APP = app
     if not MONGO_URI:
         raise RuntimeError("MONGO_URI env variable is required")
     DB = AsyncIOMotorClient(MONGO_URI)[MONGO_DB]
     await DB.deletes.create_index("at")
+    await DB.sessions.create_index("at", expireAfterSeconds=86400)
     me = await app.get_me()
     BOT_USERNAME = me.username
 
@@ -430,4 +642,5 @@ async def prepare(app):
         except Exception as e:
             print(f"[force-join] no invite link for {ch}: {e} (set FORCE_SUB_LINKS)")
     asyncio.create_task(sweeper())
+    asyncio.create_task(auto_sync())
     print(f"[filesearch] ready as @{BOT_USERNAME}, force-join channels: {len(FORCE_SUB)}")
