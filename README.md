@@ -35,3 +35,5 @@ Result buttons open `https://t.me/<bot>?start=f_<id>` -> force-join check -> fil
 | ANTHROPIC_MODEL | claude-haiku-5-5 | model used for that |
 
 In groups, disable the bot's privacy mode in @BotFather (`/setprivacy` -> Disable) so it can read search messages.
+
+| SYNC_EVERY | 30 | seconds between automatic channel syncs (indexing is automatic; `/indexall` = manual full rescan, `/count` = total) |
