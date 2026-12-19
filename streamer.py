@@ -29,6 +29,10 @@ CHUNK = 1024 * 1024  # Telegram's maximum GetFile limit
 PER_DC = max(1, int(os.environ.get("PER_DC_SESSIONS", "4")))
 MAX_INFLIGHT = max(1, int(os.environ.get("MAX_INFLIGHT", "64")))
 META_CACHE = 512
+# Shared chunk cache: when many viewers watch the same film, each 1 MB chunk is fetched from Telegram ONCE.
+CACHE_MB = int(os.environ.get("CHUNK_CACHE_MB", "128"))
+# RAM budget for in-flight chunks across ALL streams; the per-stream window shrinks as viewers are added.
+STREAM_MEM_MB = int(os.environ.get("STREAM_MEM_MB", "160"))
 
 _inflight = asyncio.Semaphore(MAX_INFLIGHT)
 
@@ -38,6 +42,57 @@ def get_media(msg):
         return None
     return (msg.document or msg.video or msg.audio or msg.animation
             or msg.voice or msg.video_note)
+
+
+# ───────────────────────── shared chunk cache ─────────────────────────
+class ChunkCache:
+    """LRU of 1 MB chunks + single-flight: concurrent requests for the same chunk share ONE Telegram fetch."""
+
+    def __init__(self, max_bytes):
+        self.max, self.size = max_bytes, 0
+        self.d = OrderedDict()
+        self.pending = {}
+        self.hits = self.misses = self.joined = 0
+
+    def _put(self, key, data):
+        if self.max <= 0 or key in self.d:
+            return
+        self.d[key] = data
+        self.size += len(data)
+        while self.size > self.max and self.d:
+            _, old = self.d.popitem(last=False)
+            self.size -= len(old)
+
+    async def get(self, key, loader):
+        v = self.d.get(key)
+        if v is not None:
+            self.d.move_to_end(key)
+            self.hits += 1
+            return v
+        fut = self.pending.get(key)
+        if fut is None:
+            self.misses += 1
+
+            async def run():
+                try:
+                    data = await loader()
+                    self._put(key, data)
+                    return data
+                finally:
+                    self.pending.pop(key, None)
+            fut = self.pending[key] = asyncio.ensure_future(run())
+        else:
+            self.joined += 1
+        # shield: one viewer disconnecting must not cancel the fetch other viewers are waiting on
+        return await asyncio.shield(fut)
+
+    def stats(self):
+        total = self.hits + self.misses + self.joined
+        saved = self.hits + self.joined
+        return {"mb": self.size // (1024 * 1024), "hit_pct": round(100 * saved / total) if total else 0}
+
+
+CACHE = ChunkCache(CACHE_MB * 1024 * 1024)
 
 
 # ───────────────────────── per-file metadata ─────────────────────────
@@ -243,11 +298,16 @@ class Streamer:
         self._meta_locks.pop(key, None)
         return m
 
+    def active_streams(self):
+        return sum(w.active for w in self.workers)
+
     async def stream(self, worker, meta, start, end, max_window):
         worker.active += 1
         try:
-            async for chunk in iter_range(lambda off: worker.fetch(meta, off),
-                                          start, end, max_window):
+            # more viewers -> smaller per-stream window, so 50-60 streams never exhaust RAM
+            cap = max(2, min(max_window, STREAM_MEM_MB // max(1, self.active_streams())))
+            fetch = lambda off: CACHE.get((meta.mid, off // CHUNK), lambda: worker.fetch(meta, off))
+            async for chunk in iter_range(fetch, start, end, cap):
                 yield chunk
         finally:
             worker.active -= 1
