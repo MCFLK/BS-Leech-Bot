@@ -495,7 +495,7 @@ async def main():
     web_app.router.add_get("/", health)
     filelink.register(app, web_app, authorized)
     convert.register(app, authorized, QUEUE, DL_DIR)
-    filesearch.register(app)
+    filesearch.register(app, authorized)
 
     runner = web.AppRunner(web_app, handler_cancellation=True)  # stop fetching when the viewer leaves
     await runner.setup()
