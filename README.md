@@ -37,3 +37,10 @@ Result buttons open `https://t.me/<bot>?start=f_<id>` -> force-join check -> fil
 In groups, disable the bot's privacy mode in @BotFather (`/setprivacy` -> Disable) so it can read search messages.
 
 | SYNC_EVERY | 30 | seconds between automatic channel syncs (indexing is automatic; `/indexall` = manual full rescan, `/count` = total) |
+| BRAND | CineLK | name shown in /start, /stats and About |
+| UPDATES_URL | first force-join link | link for the Updates button |
+| CHUNK_CACHE_MB | 128 | shared stream cache - viewers of the same film share one Telegram fetch |
+| STREAM_MEM_MB | 160 | RAM budget for in-flight stream chunks (per-stream window shrinks as viewers grow) |
+
+Commands: `/start`, `/stats` (everyone) - `/broadcast`, `/count`, `/indexall` (admins).
+Linking the file channel: forward any file from it to the bot once (admin). The bot saves the channel access in MongoDB.
