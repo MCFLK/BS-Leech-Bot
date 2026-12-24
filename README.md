@@ -44,3 +44,14 @@ In groups, disable the bot's privacy mode in @BotFather (`/setprivacy` -> Disabl
 
 Commands: `/start`, `/stats` (everyone) - `/broadcast`, `/count`, `/indexall` (admins).
 Linking the file channel: forward any file from it to the bot once (admin). The bot saves the channel access in MongoDB.
+| OWNER_ID | - | your Telegram id (comma separated for several admins; `OWNER_IDS` also works). Only admins can use admin commands |
+| INDEX_RAM_PCT | 50 | indexing never uses more than this % of the RAM limit (it pauses and frees memory instead) |
+| INDEX_BATCH | 100 | messages scanned per step while indexing |
+| INDEX_PAUSE | 0.3 | seconds the indexer rests between steps so the bot never freezes |
+
+Admin commands (OWNER_ID only): `/admin` panel, `/index` (forward a file from a channel the bot administers, reply `/index`),
+`/deldb` (delete all movies from the database, asks for confirmation), `/broadcast`, `/count`, `/indexall`.
+
+Inline search: enable it once in @BotFather -> `/setinline` -> choose your bot -> set a placeholder such as `Search films...`.
+Then the Search button in /start (and `@yourbot film name` in any chat) lists films; tapping a result shares a card whose
+"Get file" button opens the bot (force-join + auto-delete still apply).
