@@ -27,7 +27,9 @@ import filesearch
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OWNERS = {int(x) for x in os.environ.get("OWNER_IDS", "").replace(" ", "").split(",") if x}
+# OWNER_ID (one id) and/or OWNER_IDS (comma separated) - only these users can use admin commands
+OWNERS = {int(x) for x in (os.environ.get("OWNER_ID", "") + "," + os.environ.get("OWNER_IDS", "")).replace(" ", "").split(",")
+          if x.lstrip("-").isdigit()}
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "telegram")
 
 DL_DIR = os.environ.get("DL_DIR", "/app/downloads")
