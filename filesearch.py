@@ -1,12 +1,16 @@
 """
-Film search + deep-link delivery for your own short-film library.
+Film search + deep-link delivery + WebApp integration for your own film library.
 
 Flow
-  1. Any video/document posted (or forwarded) in BIN_CHANNEL is indexed in MongoDB.
-  2. Users type a name in PM or in a group -> paginated results (url buttons).
-  3. Blue "Generate Links" button -> deep links (t.me/<bot>?start=f_<id>) + website watch links.
-  4. Deep link -> force-join check -> file is copied to the user's PM -> deleted after DELETE_AFTER s.
-  5. Wrong spelling -> "Did you mean ...?" (fuzzy match, optional Claude for hard cases).
+  1. Any video/document posted (or forwarded) in BIN_CHANNEL is indexed in MongoDB
+     with rich release metadata parsed by file_ai.py.
+  2. Users type a name in PM or in a group -> paginated results (auto-deleted after
+     RESULTS_DELETE_AFTER s, default 1200 s = 20 minutes).
+  3. Users can also tap "Open Web App" in /start (or /app) to browse TMDB posters,
+     cast, trailers, and filter every file by resolution, encoding, quality & encoder.
+  4. Clicking any file in search or WebApp opens t.me/<bot>?start=f_<id> -> force-join
+     check -> file is copied to PM -> deleted after DELETE_AFTER s.
+  5. Wrong spelling -> "Did you mean ...?" (fuzzy match, optional AI for hard cases).
 """
 import os
 import re
@@ -28,6 +32,7 @@ from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import FloodWait, UserNotParticipant
 from pyrogram.handlers import MessageHandler, CallbackQueryHandler, InlineQueryHandler
 
+import file_ai
 import filelink
 import streamer
 import pyrogram.errors as perr
@@ -35,13 +40,16 @@ import pyrogram.errors as perr
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BIN_CHANNEL = int(os.environ.get("BIN_CHANNEL", "0"))
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
+WEBAPP_URL = (os.environ.get("WEBAPP_URL", "") or (f"{BASE_URL}/app" if BASE_URL.startswith("https") else "")).rstrip("/")
+SET_MENU_BUTTON = os.environ.get("SET_MENU_BUTTON", "1") == "1"
 
 MONGO_URI = os.environ.get("MONGO_URI", "")
 MONGO_DB = os.environ.get("MONGO_DB", "filmbot")
 
 FORCE_SUB = [int(x) for x in os.environ.get("FORCE_SUB", "").replace(" ", "").split(",") if x]
 FORCE_SUB_LINKS = [x.strip() for x in os.environ.get("FORCE_SUB_LINKS", "").split(",") if x.strip()]
-JOIN_IMAGE = os.environ.get("JOIN_IMAGE", "")          # optional https URL of the join banner
+JOIN_IMAGE = os.environ.get("JOIN_IMAGE", "")
+
 
 def _ids(*names):
     out = set()
@@ -52,35 +60,37 @@ def _ids(*names):
     return out
 
 
-ADMINS = _ids("OWNER_ID", "OWNER_IDS")                       # only these users can use admin commands
-INDEX_RAM_PCT = int(os.environ.get("INDEX_RAM_PCT", "50"))   # indexing may use at most this % of the RAM limit
-INDEX_BATCH = int(os.environ.get("INDEX_BATCH", "100"))      # messages fetched per step while indexing
-INDEX_PAUSE = float(os.environ.get("INDEX_PAUSE", "0.3"))    # seconds the indexer sleeps between steps
+ADMINS = _ids("OWNER_ID", "OWNER_IDS")
+INDEX_RAM_PCT = int(os.environ.get("INDEX_RAM_PCT", "50"))
+INDEX_BATCH = int(os.environ.get("INDEX_BATCH", "100"))
+INDEX_PAUSE = float(os.environ.get("INDEX_PAUSE", "0.3"))
 BRAND = os.environ.get("BRAND", "CineLK")
-UPDATES_URL = os.environ.get("UPDATES_URL", "")        # channel link for the Updates button
-SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "30"))             # seconds between channel syncs
-DELETE_AFTER = int(os.environ.get("DELETE_AFTER", "120"))     # seconds
+UPDATES_URL = os.environ.get("UPDATES_URL", "")
+SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "30"))
+DELETE_AFTER = int(os.environ.get("DELETE_AFTER", "120"))                 # delivered files (2 min)
+RESULTS_DELETE_AFTER = int(os.environ.get("RESULTS_DELETE_AFTER", "1200")) # movie search pages (20 min)
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "10"))
 MAX_RESULTS = 500
 
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")       # optional "AI" typo helper
-ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5")
 
 APP = None
-AUTH = lambda uid: False      # owner check, injected from bot.py
-CHANNELS = {BIN_CHANNEL}      # every channel whose files are indexed (BIN_CHANNEL + any added with /index)
+AUTH = lambda uid: False
+CHANNELS = {BIN_CHANNEL}
 
 
 def is_admin(uid):
     return uid in ADMINS or bool(AUTH(uid))
+
+
 BOT_USERNAME = ""
 DB = None
-JOIN_URLS = {}            # channel id -> invite url
-SESS = {}                 # search id -> session
+JOIN_URLS = {}
+SESS = {}
 _http = None
 _catalog = {"t": 0, "titles": []}
 _sync_lock = asyncio.Lock()
-_hint = {"saved": False}
 _wake = asyncio.Event()
 _seen = {"users": set(), "chats": set()}
 START_T = time.time()
@@ -91,7 +101,6 @@ _SC = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍ
 
 
 def sc(t):
-    """small-caps text, e.g. 'search' -> 'ꜱᴇᴀʀᴄʜ' (plain text only, never inside HTML tags)"""
     return "".join(_SC.get(c.lower(), c) for c in t)
 
 
@@ -113,7 +122,6 @@ _peer_saved = set()
 
 
 async def remember_peer(chat=None):
-    """Store a channel's access hash in MongoDB so the bot can open the private channel after every restart."""
     chat = chat or BIN_CHANNEL
     if chat in _peer_saved:
         return True
@@ -139,16 +147,13 @@ def hsize(b):
 
 
 def norm(s):
-    s = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm|ts)$", "", s.lower())
-    s = re.sub(r"[._\-\[\]\(\)\{\}:;,!'\"/\\+]+", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
+    return file_ai.normalize_text(s)
 
 
 _CUT = re.compile(r"\b(19|20)\d{2}\b|\b(480|576|720|1080|2160)p\b|\bs\d{1,2}(e\d{1,3})?\b", re.I)
 
 
 def base_title(name):
-    """'Annabelle.2014.1080p.BluRay.mkv' -> 'annabelle 2014' (name + year, no quality junk)."""
     n = norm(name)
     m = _CUT.search(n)
     if not m:
@@ -163,8 +168,6 @@ def score(q, t):
                difflib.SequenceMatcher(None, q, t[:len(q) + 3]).ratio())
 
 
-# A file is addressed by a short token: plain message id for the main BIN_CHANNEL (keeps old links alive),
-# 'g<channel>_<id>' for files that live in any other indexed channel.
 def tok_of(chat, mid):
     return str(mid) if chat == BIN_CHANNEL else f"g{str(abs(chat))[3:]}_{mid}"
 
@@ -187,7 +190,6 @@ def tok_of_doc(d):
 
 
 def chan_filter(chat):
-    """Mongo filter for the files of one channel (old docs without a 'chat' field belong to BIN_CHANNEL)."""
     if chat == BIN_CHANNEL:
         return {"$or": [{"chat": chat}, {"chat": {"$exists": False}}]}
     return {"chat": chat}
@@ -218,12 +220,10 @@ def ram_used():
 
 
 def ram_budget():
-    """Max RSS indexing may reach: INDEX_RAM_PCT of the RAM limit, but always at least +96 MB over where we are now."""
     return max(ram_limit() * INDEX_RAM_PCT // 100, ram_used() + 96 * 1024 * 1024)
 
 
 async def ram_guard(budget):
-    """Pause (and free memory) while the bot is above its indexing budget - keeps the bot responsive."""
     for _ in range(30):
         if ram_used() <= budget:
             return
@@ -238,7 +238,28 @@ def new_sid():
     return uuid.uuid4().hex[:6]
 
 
-# ───────────────────────── raw Bot API (needed for coloured buttons) ─────────────────────────
+async def schedule_delete(chat_id, msg_ids, delay_seconds):
+    ids = [x for x in msg_ids if x]
+    if not ids or delay_seconds <= 0:
+        return None
+    res = await DB.deletes.insert_one({
+        "chat_id": chat_id,
+        "ids": ids,
+        "at": time.time() + delay_seconds,
+    })
+    return str(res.inserted_id)
+
+
+async def cancel_delete(chat_id, msg_id):
+    if not msg_id:
+        return
+    try:
+        await DB.deletes.delete_many({"chat_id": chat_id, "ids": msg_id})
+    except Exception:
+        pass
+
+
+# ───────────────────────── raw Bot API (coloured buttons + web_app) ─────────────────────────
 async def bot_api(method, **payload):
     global _http
     if _http is None:
@@ -256,13 +277,29 @@ def strip_style(kb):
                                 for row in kb["inline_keyboard"]]}
 
 
+def downgrade_webapp_to_url(kb):
+    out = []
+    for row in kb["inline_keyboard"]:
+        new_row = []
+        for b in row:
+            nb = dict(b)
+            if "web_app" in nb:
+                wa = nb.pop("web_app")
+                nb["url"] = wa.get("url", "")
+            new_row.append(nb)
+        out.append(new_row)
+    return {"inline_keyboard": out}
+
+
 async def api_styled(method, **payload):
-    """Call the Bot API; if the server rejects the button `style`, retry without colours."""
     r = await bot_api(method, **payload)
-    if not r.get("ok") and "reply_markup" in payload and "style" in json.dumps(payload["reply_markup"]):
+    if not r.get("ok") and "reply_markup" in payload:
         d = (r.get("description") or "").lower()
-        if "style" in d or "button" in d:
+        if "style" in json.dumps(payload["reply_markup"]) and ("style" in d or "button" in d):
             payload["reply_markup"] = strip_style(payload["reply_markup"])
+            r = await bot_api(method, **payload)
+        if not r.get("ok") and "web_app" in json.dumps(payload["reply_markup"]):
+            payload["reply_markup"] = downgrade_webapp_to_url(payload["reply_markup"])
             r = await bot_api(method, **payload)
     return r
 
@@ -278,20 +315,30 @@ def doc_fields(msg):
         return None
     first_line = (msg.caption or "").strip().splitlines()[:1]
     name = getattr(media, "file_name", None) or (first_line[0] if first_line else f"file_{msg.id}")
-    return {"name": name, "title": norm(name), "base": base_title(name), "size": media.file_size or 0,
-            "chat": msg.chat.id, "mid": msg.id}
+    meta = file_ai.parse_file_meta(name, msg.caption or "")
+    return {
+        "name": name,
+        "title": norm(name),
+        "base": base_title(name),
+        "size": media.file_size or 0,
+        "chat": msg.chat.id,
+        "mid": msg.id,
+        **meta,
+    }
 
 
 async def index_message(msg):
-    """Instant indexing of one message (realtime channel post, or a file copied by /genlink)."""
     try:
         if not msg.chat or msg.chat.id not in CHANNELS:
             return False
         f = doc_fields(msg)
         if not f:
             return False
-        await DB.files.update_one({"_id": key_of(msg.chat.id, msg.id)},
-                                  {"$set": {**f, "added": time.time()}}, upsert=True)
+        await DB.files.update_one(
+            {"_id": key_of(msg.chat.id, msg.id)},
+            {"$set": {**f, "added": time.time()}, "$setOnInsert": {"downloads": 0}},
+            upsert=True,
+        )
         _catalog["t"] = 0
         return True
     except Exception as e:
@@ -304,17 +351,11 @@ def scan_key(chat):
 
 
 async def set_hint(chat, mid):
-    """Remembers the highest known message id, so a scan never stops before reaching it."""
     if mid:
         await DB.meta.update_one({"_id": scan_key(chat)}, {"$max": {"hint": mid}}, upsert=True)
 
 
 async def sync_channel(chat=None, progress=None, full=False):
-    """
-    Walks one channel by message id (after the last id already scanned) and bulk-indexes every video/document.
-    First run scans everything; later runs only pick up new posts. RAM-friendly: small batches, a pause between
-    batches so the bot stays responsive, and a guard that waits while memory is above INDEX_RAM_PCT of the limit.
-    """
     chat = chat or BIN_CHANNEL
     async with _sync_lock:
         meta = await DB.meta.find_one({"_id": scan_key(chat)}) or {}
@@ -324,7 +365,7 @@ async def sync_channel(chat=None, progress=None, full=False):
         hint = meta.get("hint", 0)
         budget = ram_budget()
         try:
-            await APP.get_chat(chat)                 # make sure the channel peer is cached
+            await APP.get_chat(chat)
         except Exception as e:
             raise RuntimeError(
                 f"cannot open channel {chat} ({e}). Make sure the bot is an admin there; for the main channel "
@@ -346,8 +387,11 @@ async def sync_channel(chat=None, progress=None, full=False):
                 top = max(top, msg.id)
                 f = doc_fields(msg)
                 if f:
-                    ops.append(UpdateOne({"_id": key_of(chat, msg.id)},
-                                         {"$set": {**f, "added": time.time()}}, upsert=True))
+                    ops.append(UpdateOne(
+                        {"_id": key_of(chat, msg.id)},
+                        {"$set": {**f, "added": time.time()}, "$setOnInsert": {"downloads": 0}},
+                        upsert=True,
+                    ))
             del msgs
             if ops:
                 await DB.files.bulk_write(ops, ordered=False)
@@ -360,11 +404,11 @@ async def sync_channel(chat=None, progress=None, full=False):
             else:
                 empty = 0
             cur += batch
-            if top > meta.get("last", 0):             # checkpoint: a restart resumes from here
+            if top > meta.get("last", 0):
                 await DB.meta.update_one({"_id": scan_key(chat)}, {"$set": {"last": top}}, upsert=True)
             if progress:
                 await progress(top, found)
-            await asyncio.sleep(INDEX_PAUSE)          # let searches / streams run between batches
+            await asyncio.sleep(INDEX_PAUSE)
         await DB.meta.update_one({"_id": scan_key(chat)}, {"$set": {"last": top}}, upsert=True)
         if found:
             _catalog["t"] = 0
@@ -383,7 +427,7 @@ async def auto_sync():
                     print(f"[sync] {chat}: indexed {n} files")
             except Exception as e:
                 print("[sync]", e)
-                wait = max(SYNC_EVERY, 120)          # don't spam the log while a channel is unreachable
+                wait = max(SYNC_EVERY, 120)
         try:
             await asyncio.wait_for(_wake.wait(), wait)
         except asyncio.TimeoutError:
@@ -394,7 +438,7 @@ async def auto_sync():
 async def on_channel_post(_, m):
     await index_message(m)
     if m.chat.id not in _peer_saved and await remember_peer(m.chat.id):
-        _wake.set()                       # channel is reachable now -> sync the old files right away
+        _wake.set()
     m.stop_propagation()
 
 
@@ -406,7 +450,7 @@ async def find(query):
     cond = {"$and": [{"title": {"$regex": re.escape(t)}} for t in tokens]}
     cur = DB.files.find(cond).sort("title", 1).limit(MAX_RESULTS * 2)
     seen, out = set(), []
-    async for d in cur:                       # same name + same size = the same file uploaded twice
+    async for d in cur:
         k = (d["title"], d.get("size", 0))
         if k not in seen:
             seen.add(k)
@@ -466,11 +510,12 @@ def results_view(sid, page):
     pages = max(1, math.ceil(len(items) / PAGE_SIZE))
     page = max(0, min(page, pages - 1))
     chunk = items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    res_mins = max(1, round(RESULTS_DELETE_AFTER / 60))
 
     text = (f"🎬 <b>{len(items)}</b> result(s) for <b>{escape(s['q'])}</b>\n"
-            f"📄 Page <b>{page + 1}</b> of <b>{pages}</b>\n\n"
+            f"📄 Page <b>{page + 1}</b> of <b>{pages}</b>\n"
+            f"⏳ <i>This list auto-deletes in {res_mins} min</i>\n\n"
             "🟢 Tap a film to get it in PM 📩")
-    # films = green, page controls = blue, close = red
     rows = [[btn(f"🎞 {hsize(size)} · {pretty(name)}"[:60],
                  url=f"https://t.me/{BOT_USERNAME}?start=f_{mid}", style="success")]
             for mid, name, size in chunk]
@@ -482,12 +527,13 @@ def results_view(sid, page):
         ])
     else:
         rows.append([btn(f"📄 {page + 1} / {pages}", callback_data=f"noop:{page + 1}:{pages}", style="primary")])
+    if WEBAPP_URL.startswith("https"):
+        rows.append([btn(f"🌐 {sc('open web app')}", web_app={"url": WEBAPP_URL}, style="primary")])
     rows.append([btn("✖ Close", callback_data=f"sx:{sid}", style="danger")])
     return text, {"inline_keyboard": rows}
 
 
 async def save_sess(sid):
-    """Keep sessions in MongoDB too, so paging still works after a restart/redeploy."""
     s = SESS[sid]
     try:
         await DB.sessions.replace_one(
@@ -526,9 +572,12 @@ async def on_text(_, m):
         SESS[sid] = {"q": q, "items": items, "uid": m.from_user.id, "t": time.time()}
         await save_sess(sid)
         text, kb = results_view(sid, 0)
-        await api_styled("sendMessage", chat_id=m.chat.id, text=text, parse_mode="HTML",
-                         reply_markup=kb,
-                         reply_parameters={"message_id": m.id, "allow_sending_without_reply": True})
+        r = await api_styled("sendMessage", chat_id=m.chat.id, text=text, parse_mode="HTML",
+                             reply_markup=kb,
+                             reply_parameters={"message_id": m.id, "allow_sending_without_reply": True})
+        if r.get("ok"):
+            # Auto-delete the movie showing page after RESULTS_DELETE_AFTER (default 20 minutes)
+            await schedule_delete(m.chat.id, [r["result"]["message_id"]], RESULTS_DELETE_AFTER)
         return
 
     sug = await suggest(q)
@@ -539,24 +588,26 @@ async def on_text(_, m):
     sid = new_sid()
     SESS[sid] = {"q": q, "sug": sug, "uid": m.from_user.id, "t": time.time()}
     await save_sess(sid)
+    res_mins = max(1, round(RESULTS_DELETE_AFTER / 60))
     rows = [[btn(f"🔍 {t.title()}", callback_data=f"sg:{sid}:{i}", style="success")] for i, t in enumerate(sug)]
     rows.append([btn("❌ Cancel", callback_data=f"sx:{sid}", style="danger")])
-    await api_styled(
+    r = await api_styled(
         "sendMessage", chat_id=m.chat.id, parse_mode="HTML",
         text=f'🔎 No exact results for <i>"{escape(q)}"</i>\n\nDid you mean one of these?\n'
-             "<i>Click a suggestion to search:</i>",
+             f"<i>Click a suggestion to search (auto-deleted in {res_mins} min):</i>",
         reply_markup={"inline_keyboard": rows},
         reply_parameters={"message_id": m.id, "allow_sending_without_reply": True})
+    if r.get("ok"):
+        await schedule_delete(m.chat.id, [r["result"]["message_id"]], RESULTS_DELETE_AFTER)
 
 
 # ───────────────────────── callbacks ─────────────────────────
 def link_blocks(entries, title):
-    """Builds link messages that each stay under Telegram's 4096-char limit."""
     out, cur = [], f"🔗 <b>{title}</b>\n\n"
-    for i, (fid, name, size) in enumerate(entries, 1):          # fid is a file token (see tok_of)
+    for i, (fid, name, size) in enumerate(entries, 1):
         deep = f"https://t.me/{BOT_USERNAME}?start=f_{fid}"
         block = f"{i}. <b>{escape(pretty(name))}</b> ({hsize(size)})\n📩 <a href=\"{deep}\">Get file</a>"
-        if BASE_URL and str(fid).isdigit():                   # Watch/Download exist for BIN_CHANNEL files
+        if BASE_URL and str(fid).isdigit():
             L = filelink.links(int(fid), name)
             block += (f" · ▶️ <a href=\"{escape(L['watch'])}\">Watch</a>"
                       f" · ⬇️ <a href=\"{escape(L['dl'])}\">Download</a>")
@@ -579,7 +630,7 @@ async def on_cb(_, q):
             await q.answer("Something went wrong. Please try again.", show_alert=True)
         except Exception:
             pass
-    q.stop_propagation()          # raises StopPropagation, so it must be the last statement
+    q.stop_propagation()
 
 
 async def _cb(q):
@@ -597,7 +648,7 @@ async def _cb(q):
     if kind == "ad":
         return await _admin_cb(q, parts)
 
-    if kind == "fl":                         # Generate Links under a delivered file (PM)
+    if kind == "fl":
         fid = parts[0]
         ref = parse_tok(fid)
         doc = await DB.files.find_one({"_id": key_of(*ref)}) if ref else None
@@ -612,13 +663,12 @@ async def _cb(q):
             payload["reply_markup"] = {"inline_keyboard": [[btn("▶️ Watch", url=L["watch"], style="success"),
                                                             btn("⬇️ Download", url=L["dl"], style="primary")]]}
         r = await api_styled("sendMessage", **payload)
-        if not r.get("ok") and "reply_markup" in payload:          # bad button URL -> send plain links
+        if not r.get("ok") and "reply_markup" in payload:
             payload.pop("reply_markup")
             r = await bot_api("sendMessage", **payload)
         if not r.get("ok"):
             return await q.answer("❌ " + str(r.get("description", "failed"))[:150], show_alert=True)
-        await DB.deletes.insert_one({"chat_id": q.message.chat.id, "ids": [r["result"]["message_id"]],
-                                     "at": time.time() + DELETE_AFTER})
+        await schedule_delete(q.message.chat.id, [r["result"]["message_id"]], DELETE_AFTER)
         return await q.answer("Links generated ✅")
 
     sid = parts[0]
@@ -635,7 +685,7 @@ async def _cb(q):
                          parse_mode="HTML", reply_markup=kb)
         await q.answer()
 
-    elif kind == "sg":                      # suggestion clicked -> real search
+    elif kind == "sg":
         term = s["sug"][int(parts[1])]
         items = await find(term)
         if not items:
@@ -650,6 +700,7 @@ async def _cb(q):
 
     elif kind == "sx":
         SESS.pop(sid, None)
+        await cancel_delete(chat_id, mid)
         await q.message.delete()
         await q.answer()
 
@@ -664,7 +715,7 @@ async def missing_channels(uid):
                 missing.append(ch)
         except UserNotParticipant:
             missing.append(ch)
-        except Exception as e:                      # bot not admin / bad id -> don't lock users out
+        except Exception as e:
             print(f"[force-join] check failed for {ch}: {e}")
     return missing
 
@@ -694,7 +745,7 @@ async def send_join_gate(m, fid):
 async def on_start_file(_, m):
     if m.from_user:
         await _deliver(m)
-    m.stop_propagation()          # raises StopPropagation, so it must be the last statement
+    m.stop_propagation()
 
 
 async def _deliver(m):
@@ -717,18 +768,19 @@ async def _deliver(m):
             reply_markup={"inline_keyboard": [[btn("🔗 Generate Links", callback_data=f"fl:{tok}", style="primary")]]})
         if not r.get("ok"):
             desc = r.get("description", "copyMessage failed")
-            if "not found" in desc.lower():            # file was deleted from the channel
+            if "not found" in desc.lower():
                 await DB.files.delete_one({"_id": key_of(chat, mid)})
                 return await m.reply_text("❌ That file was removed from the library.")
             raise RuntimeError(desc)
 
         await bump("delivered")
+        await DB.files.update_one({"_id": key_of(chat, mid)}, {"$inc": {"downloads": 1}})
         ids = [r["result"]["message_id"], m.id]
         n = await bot_api("sendMessage", chat_id=m.chat.id,
                           text=f"⏳ This file will be deleted in {mins} minute(s). Forward or save it now.")
         if n.get("ok"):
             ids.append(n["result"]["message_id"])
-        await DB.deletes.insert_one({"chat_id": m.chat.id, "ids": ids, "at": time.time() + DELETE_AFTER})
+        await schedule_delete(m.chat.id, ids, DELETE_AFTER)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -736,32 +788,37 @@ async def _deliver(m):
                            "Owner: make sure the bot is an admin of the channel that holds the file.")
 
 
-# ───────────────────────── start menu ─────────────────────────
+# ───────────────────────── start menu + WebApp ─────────────────────────
 def home_text(u):
     name = escape(u.first_name or "friend")
+    res_mins = max(1, round(RESULTS_DELETE_AFTER / 60))
     return (f"┌────── ⌜ {sc('information')} ⌟ ──────•\n"
             f"┊ ◍ {sc('hey')} <a href=\"tg://user?id={u.id}\">{name}</a>\n"
             f"┊ ◍ {sc('i am')} <a href=\"https://t.me/{BOT_USERNAME}\">{escape(BRAND)}</a>\n"
             "└─────────────────────•\n"
             f"» ✦ {sc('most powerful film bot')}\n"
+            f"» ✦ {sc('browse posters in the web app')}\n"
             f"» ✦ {sc('fast search in pm and groups')}\n"
             f"» ✦ {sc('smart spelling suggestions')}\n"
             f"» ✦ {sc('download or watch online')}\n"
             "•─────────────────────•\n"
+            f"⏳ Search lists auto-delete in {res_mins} min\n"
             f"❖ {sc('powered by')} »» <b>{escape(BRAND)}</b>")
 
 
 def home_kb():
     upd = UPDATES_URL or next(iter(JOIN_URLS.values()), "")
+    rows = []
+    if WEBAPP_URL.startswith("https"):
+        rows.append([btn(f"🎬 {sc('open web app')}", web_app={"url": WEBAPP_URL}, style="primary")])
+    rows.append([btn(f"➕ {sc('add me in your group')} ➕", url=f"https://t.me/{BOT_USERNAME}?startgroup=true", style="success")])
     row2 = [btn(f"⌜ {sc('search')} ⌟", switch_inline_query_current_chat="", style="primary")]
     if upd:
         row2.append(btn(f"⌜ {sc('updates')} ⌟", url=upd, style="primary"))
-    return {"inline_keyboard": [
-        [btn(f"➕ {sc('add me in your group')} ➕", url=f"https://t.me/{BOT_USERNAME}?startgroup=true", style="success")],
-        row2,
-        [btn(f"⌜ {sc('help')} ⌟", callback_data="st:help", style="danger"),
-         btn(f"⌜ {sc('about')} ⌟", callback_data="st:about", style="danger")],
-    ]}
+    rows.append(row2)
+    rows.append([btn(f"⌜ {sc('help')} ⌟", callback_data="st:help", style="danger"),
+                 btn(f"⌜ {sc('about')} ⌟", callback_data="st:about", style="danger")])
+    return {"inline_keyboard": rows}
 
 
 def sub_kb():
@@ -770,25 +827,25 @@ def sub_kb():
 
 
 HELP_TEXT = ("🔎 <b>How to use</b>\n"
-             "• Type a film name in this chat (PM or group)\n"
-             "• Tap a green result to get the file in PM\n"
-             "• Misspelled it? Tap one of the suggestions\n"
-             "• Inline search: type the bot's @username + a film name in any chat\n"
-             "• Under every file: <b>Generate Links</b> for Watch / Download\n"
-             "• Files are deleted after 2 minutes, so save or forward them\n\n"
+             "• Tap <b>Open Web App</b> (or /app) to browse TMDB posters & filter files\n"
+             "• Or type a film name in this chat (PM or group)\n"
+             "• Tap a film to get it in PM (force-join check applies)\n"
+             "• Search result pages auto-delete after 20 minutes\n"
+             "• Delivered files auto-delete after 2 minutes, so save or forward them\n\n"
              "📋 <b>Commands</b>\n"
              "/start - main menu\n"
+             "/app - open movie WebApp\n"
              "/stats - library and bot statistics\n\n"
              "🛡 <b>Admins</b>\n"
-             "/admin - admin panel · /index - add a channel (reply to a forwarded file) · "
-             "/broadcast · /deldb - delete all movies")
+             "/admin · /index · /broadcast · /deldb")
 
 
 def about_text():
     return (f"ℹ️ <b>About {escape(BRAND)}</b>\n\n"
-            f"🎬 A private film library bot.\n"
-            f"⚡ Search in PM and groups, instant delivery, online streaming.\n"
-            f"🔒 Files are auto-deleted from chats after {max(1, round(DELETE_AFTER / 60))} minutes.\n\n"
+            f"🎬 A private film library bot & TMDB WebApp.\n"
+            f"⚡ Smart AI file matching, instant delivery, online streaming.\n"
+            f"🔒 Search lists auto-delete after {max(1, round(RESULTS_DELETE_AFTER / 60))} min; "
+            f"files after {max(1, round(DELETE_AFTER / 60))} min.\n\n"
             f"❖ {sc('powered by')} »» <b>{escape(BRAND)}</b>")
 
 
@@ -796,6 +853,21 @@ async def on_start(_, m):
     if m.from_user:
         await api_styled("sendMessage", chat_id=m.chat.id, text=home_text(m.from_user), parse_mode="HTML",
                          reply_markup=home_kb(), link_preview_options={"is_disabled": True})
+    m.stop_propagation()
+
+
+async def cmd_app(_, m):
+    if not WEBAPP_URL.startswith("https"):
+        await m.reply_text("⚠️ Set an HTTPS `BASE_URL` or `WEBAPP_URL` to enable the WebApp.")
+    else:
+        await api_styled(
+            "sendMessage",
+            chat_id=m.chat.id,
+            parse_mode="HTML",
+            text=f"🎬 <b>{escape(BRAND)} WebApp</b>\n\nBrowse movies & TV series, check trailers and cast, "
+                 "filter by quality/encoding/encoder, and send any file straight to PM.",
+            reply_markup={"inline_keyboard": [[btn(f"🎬 {sc('open web app')}", web_app={"url": WEBAPP_URL}, style="primary")]]},
+        )
     m.stop_propagation()
 
 
@@ -819,7 +891,6 @@ async def _start_cb(q, action):
 
 # ───────────────────────── users / stats / broadcast ─────────────────────────
 async def track(_, m):
-    """Remembers every user who talks to the bot in PM, and every group it is used in (for /stats, /broadcast)."""
     try:
         if not m.chat:
             return
@@ -889,7 +960,7 @@ async def _broadcast(m, src, text):
     status = await m.reply_text(f"📣 Broadcasting to **{len(users)}** users…")
     ok = gone = fail = 0
     for i, uid in enumerate(users, 1):
-        for attempt in range(2):
+        for _ in range(2):
             try:
                 if src:
                     await APP.copy_message(uid, src.chat.id, src.id)
@@ -905,7 +976,7 @@ async def _broadcast(m, src, text):
             except Exception:
                 fail += 1
             break
-        await asyncio.sleep(0.05)                  # ~20 msgs/s, inside Telegram's limit
+        await asyncio.sleep(0.05)
         if i % 100 == 0:
             try:
                 await status.edit_text(f"📣 {i}/{len(users)} · ✅ {ok} · 🚫 {gone} · ❌ {fail}")
@@ -928,7 +999,7 @@ async def _inline(q):
     else:
         if query:
             items = await find(query)
-        else:                                                   # empty query -> newest films
+        else:
             cur = DB.files.find({}).sort("added", -1).limit(100)
             items = [(tok_of_doc(d), d["name"], d.get("size", 0)) async for d in cur]
         if len(_icache) > 200:
@@ -950,7 +1021,7 @@ async def _inline(q):
     if not results:
         payload["button"] = {"text": "No films found - open the bot", "start_parameter": "search"}
     r = await bot_api("answerInlineQuery", **payload)
-    if not r.get("ok") and "style" in json.dumps(results):     # colours rejected -> plain buttons
+    if not r.get("ok") and "style" in json.dumps(results):
         for res in results:
             res["reply_markup"] = strip_style(res["reply_markup"])
         r = await bot_api("answerInlineQuery", **payload)
@@ -966,7 +1037,7 @@ async def on_inline(_, q):
         traceback.print_exc()
 
 
-# ───────────────────────── admin: channels, indexing, delete, panel ─────────────────────────
+# ───────────────────────── admin panel ─────────────────────────
 async def chan_title(chat):
     if chat == BIN_CHANNEL:
         return "Main file channel"
@@ -975,7 +1046,6 @@ async def chan_title(chat):
 
 
 async def scan_with_status(chat_id, chans):
-    """Scans the given channels (full) and keeps ONE status message updated."""
     r = await bot_api("sendMessage", chat_id=chat_id, text="⏳ Starting the scan…")
     if not r.get("ok"):
         return
@@ -985,18 +1055,17 @@ async def scan_with_status(chat_id, chans):
     async def edit(text):
         await bot_api("editMessageText", chat_id=chat_id, message_id=mid, text=text, parse_mode="HTML")
 
-    total, lines = 0, []
+    lines = []
     for chat in chans:
         title = escape(await chan_title(chat))
 
         async def progress(top, found, title=title):
-            if time.time() - state["t"] > 4:                    # edit at most every 4 s (flood safe)
+            if time.time() - state["t"] > 4:
                 state["t"] = time.time()
                 await edit(f"⏳ <b>{title}</b>\nscanned up to message {top} · {found} files\n"
                            f"🧠 RAM {ram_used() // 1048576} MB (limit for indexing {ram_budget() // 1048576} MB)")
         try:
             n = await sync_channel(chat, progress=progress, full=True)
-            total += n
             have = await DB.files.count_documents(chan_filter(chat))
             lines.append(f"✅ <b>{title}</b> - {n} scanned, {have} in library")
         except Exception as e:
@@ -1006,7 +1075,6 @@ async def scan_with_status(chat_id, chans):
 
 
 async def cmd_index(_, m):
-    """Admin: forward a file from a channel (bot must be admin there), reply to it with /index."""
     if not m.from_user or not is_admin(m.from_user.id):
         await m.reply_text("⛔ Admins only.")
     else:
@@ -1046,14 +1114,12 @@ async def cmd_count(_, m):
 
 
 async def cmd_indexall(_, m):
-    """Optional manual full rescan of every indexed channel (indexing is already automatic)."""
     if m.from_user and is_admin(m.from_user.id):
         asyncio.create_task(scan_with_status(m.chat.id, list(CHANNELS)))
     m.stop_propagation()
 
 
 async def cmd_link(_, m):
-    """Admin forwards any file from the MAIN file channel -> bot saves channel access and indexes everything."""
     if m.from_user and is_admin(m.from_user.id):
         if await remember_peer():
             await set_hint(BIN_CHANNEL, m.forward_from_message_id)
@@ -1076,9 +1142,7 @@ async def cmd_deldb(_, m):
     else:
         n = await DB.files.count_documents({})
         await api_styled("sendMessage", chat_id=m.chat.id, parse_mode="HTML",
-                         text=f"⚠️ <b>Delete ALL {n} films from the database?</b>\n\nThis cannot be undone. "
-                              "Channels stay linked (new uploads are indexed again); the files in your Telegram "
-                              "channels are NOT touched.",
+                         text=f"⚠️ <b>Delete ALL {n} films from the database?</b>\n\nThis cannot be undone.",
                          reply_markup=confirm_kb("ad:delyes", "🗑 Yes, delete everything"))
     m.stop_propagation()
 
@@ -1091,7 +1155,9 @@ async def panel_text():
             f"🎬 Films: <b>{files}</b>   🗂 Channels: <b>{len(CHANNELS)}</b>\n"
             f"👥 Users: <b>{users}</b>   🏘 Groups: <b>{chats}</b>\n"
             f"🧠 RAM: <b>{ram_used() // 1048576} MB</b> of {ram_limit() // 1048576} MB "
-            f"(indexing limit {INDEX_RAM_PCT}%)")
+            f"(indexing limit {INDEX_RAM_PCT}%)\n"
+            f"⏳ List auto-delete: <b>{max(1, round(RESULTS_DELETE_AFTER / 60))}m</b> · "
+            f"File auto-delete: <b>{max(1, round(DELETE_AFTER / 60))}m</b>")
 
 
 def panel_kb():
@@ -1167,20 +1233,17 @@ async def _admin_cb(q, parts):
         return await q.answer("Rescan started 🔄")
     elif act == "del":
         n = await DB.files.count_documents({})
-        await show(f"⚠️ <b>Delete ALL {n} films from the database?</b>\n\nThis cannot be undone. Channels stay linked; "
-                   "your Telegram channels are NOT touched.", confirm_kb("ad:delyes", "🗑 Yes, delete everything"))
+        await show(f"⚠️ <b>Delete ALL {n} films from the database?</b>", confirm_kb("ad:delyes", "🗑 Yes, delete everything"))
     elif act == "delyes":
         res = await DB.files.delete_many({})
         await DB.sessions.delete_many({})
         _catalog["t"] = 0
         _icache.clear()
-        await show(f"✅ Deleted <b>{res.deleted_count}</b> films from the database.\n"
-                   "New uploads are indexed again; use Rescan all to rebuild from your channels.", back_panel_kb())
+        await show(f"✅ Deleted <b>{res.deleted_count}</b> films from the database.", back_panel_kb())
     await q.answer()
 
 
 async def sweeper():
-    """Deletes due messages; survives restarts because jobs live in MongoDB."""
     while True:
         try:
             async for job in DB.deletes.find({"at": {"$lte": time.time()}}).limit(50):
@@ -1205,11 +1268,10 @@ def register(app, authorized=None):
     in_channels = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id in CHANNELS)
     from_bin = filters.create(
         lambda _, __, m: bool(getattr(m, "forward_from_chat", None)) and m.forward_from_chat.id == BIN_CHANNEL)
-    # group -2: bookkeeping only (never stops anything)
     app.add_handler(MessageHandler(track, filters.all), group=-2)
-    # group -1 runs before the handlers in bot.py; each handler ends with stop_propagation()
     app.add_handler(MessageHandler(on_start_file, filters.command("start") & filters.private & start_file), group=-1)
     app.add_handler(MessageHandler(on_start, filters.command("start") & ~start_file), group=-1)
+    app.add_handler(MessageHandler(cmd_app, filters.command(["app", "web", "webapp"])), group=-1)
     app.add_handler(MessageHandler(cmd_stats, filters.command("stats")), group=-1)
     app.add_handler(MessageHandler(cmd_broadcast, filters.command("broadcast")), group=-1)
     app.add_handler(MessageHandler(cmd_admin, filters.command("admin")), group=-1)
@@ -1240,7 +1302,7 @@ async def prepare(app):
     me = await app.get_me()
     BOT_USERNAME = me.username
 
-    if not filelink.BIN_HASH:                       # restore channel access saved on an earlier run
+    if not filelink.BIN_HASH:
         d = await DB.meta.find_one({"_id": "bin"})
         if d:
             try:
@@ -1251,7 +1313,7 @@ async def prepare(app):
             except Exception as e:
                 print("[filesearch] saved channel access failed:", e)
 
-    async for c in DB.channels.find({}):                # channels added earlier with /index
+    async for c in DB.channels.find({}):
         CHANNELS.add(c["_id"])
         if c.get("hash"):
             try:
@@ -1272,6 +1334,15 @@ async def prepare(app):
                                                  else await app.export_chat_invite_link(ch))
         except Exception as e:
             print(f"[force-join] no invite link for {ch}: {e} (set FORCE_SUB_LINKS)")
+
+    if SET_MENU_BUTTON and WEBAPP_URL.startswith("https"):
+        await bot_api("setChatMenuButton", menu_button={
+            "type": "web_app",
+            "text": "Movies",
+            "web_app": {"url": WEBAPP_URL},
+        })
+
     asyncio.create_task(sweeper())
     asyncio.create_task(auto_sync())
-    print(f"[filesearch] ready as @{BOT_USERNAME}, force-join channels: {len(FORCE_SUB)}")
+    print(f"[filesearch] ready as @{BOT_USERNAME}, force-join: {len(FORCE_SUB)}, "
+          f"results auto-delete: {RESULTS_DELETE_AFTER}s, webapp: {WEBAPP_URL or 'off'}")

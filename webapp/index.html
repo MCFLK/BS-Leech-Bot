@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>CineLK WebApp</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root{--bg:#f4f5f7;--surface:#ffffff;--surface2:#f0f2f5;--border:#e2e5ea;--fg:#111318;--mut:#5f6672;--acc:#6d5ce7;--acc2:#5a49d6}
+    html.dark{--bg:#0e0f12;--surface:#181a20;--surface2:#22252d;--border:#2a2e38;--fg:#f3f4f6;--mut:#9aa1ae;--acc:#7c6cf0;--acc2:#6b5ae2}
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;min-height:100vh}
+    a{color:inherit;text-decoration:none}
+    button,select,input{font:inherit;color:inherit}
+    .wrap{max-width:1120px;margin:0 auto;padding:0 16px 40px}
+    header{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+    .bar{max-width:1120px;margin:0 auto;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;cursor:pointer}
+    .logo{width:34px;height:34px;border-radius:10px;background:var(--acc);display:grid;place-items:center;color:#fff;font-weight:800}
+    .icon-btn{width:40px;height:40px;border-radius:999px;border:1px solid var(--border);background:var(--surface);display:grid;place-items:center;cursor:pointer}
+    .search-box{position:relative;margin:18px 0 22px}
+    .search-in{width:100%;height:50px;border-radius:999px;border:1px solid var(--border);background:var(--surface);padding:0 58px 0 20px;outline:none;font-size:15px}
+    .search-in:focus{border-color:var(--acc)}
+    .search-go{position:absolute;right:6px;top:6px;width:38px;height:38px;border-radius:999px;border:none;background:var(--acc);color:#fff;cursor:pointer;font-size:16px}
+    .sugs{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}
+    .sug{padding:6px 12px;border-radius:999px;border:1px solid var(--border);background:var(--surface2);font-size:13px;cursor:pointer}
+    .drop{position:absolute;left:0;right:0;top:58px;z-index:40;background:var(--surface);border:1px solid var(--border);border-radius:16px;max-height:380px;overflow:auto;box-shadow:0 18px 40px rgba(0,0,0,.35)}
+    .drop-item{display:flex;gap:12px;padding:10px 14px;align-items:center;border-bottom:1px solid var(--border);cursor:pointer}
+    .drop-item:last-child{border-bottom:none}
+    .drop-item:hover{background:var(--surface2)}
+    .drop-item img{width:42px;height:62px;border-radius:6px;object-fit:cover;background:var(--surface2)}
+    .hero{position:relative;border-radius:18px;overflow:hidden;min-height:300px;background:var(--surface);display:flex;align-items:flex-end;margin-bottom:28px}
+    .hero img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+    .hero::after{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(0,0,0,.92) 8%,rgba(0,0,0,.45) 55%,rgba(0,0,0,.15))}
+    .hero-in{position:relative;z-index:2;padding:22px;color:#fff;max-width:680px}
+    .hero h1{font-size:clamp(24px,4vw,36px);line-height:1.15;margin:8px 0}
+    .hero p{font-size:14px;color:rgba(255,255,255,.82);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+    .meta{font-size:13px;color:rgba(255,255,255,.8);margin-bottom:6px}
+    .sec{margin:24px 0}
+    .sec-h{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+    .sec-h h2{font-size:19px;font-weight:700}
+    .navs{display:flex;gap:6px}
+    .row{display:flex;gap:14px;overflow-x:auto;padding-bottom:6px;scroll-behavior:smooth}
+    .row::-webkit-scrollbar{display:none}
+    .card{flex:0 0 156px;cursor:pointer}
+    .poster{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;background:var(--surface2);margin-bottom:8px}
+    .poster img{width:100%;height:100%;object-fit:cover}
+    .card-t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .card-y{font-size:12px;color:var(--mut)}
+    .detail-bg{border-radius:16px;overflow:hidden;aspect-ratio:16/9;background:var(--surface2);margin:16px 0}
+    .detail-bg img{width:100%;height:100%;object-fit:cover}
+    .trailer-btn{display:inline-flex;align-items:center;gap:8px;background:#e50914;color:#fff;border:none;border-radius:999px;padding:10px 18px;font-weight:600;cursor:pointer;margin:12px 0}
+    .cast-row{display:flex;gap:12px;overflow-x:auto;padding:6px 0}
+    .cast{flex:0 0 92px}
+    .cast img{width:92px;height:122px;border-radius:10px;object-fit:cover;background:var(--surface2)}
+    .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0}
+    @media(min-width:680px){.filters{grid-template-columns:repeat(4,minmax(0,1fr))}}
+    .filters select{height:42px;border-radius:10px;border:1px solid var(--border);background:var(--surface);padding:0 12px}
+    .file{display:flex;gap:12px;align-items:flex-start;padding:14px;border:1px solid var(--border);background:var(--surface);border-radius:12px;margin-bottom:10px;cursor:pointer;transition:border-color .15s}
+    .file:hover{border-color:var(--acc)}
+    .f-ico{width:42px;height:42px;flex-shrink:0;border-radius:10px;background:var(--surface2);display:grid;place-items:center;font-size:18px}
+    .f-name{font-size:14px;font-weight:600;word-break:break-word;margin-bottom:6px}
+    .f-meta{font-size:12px;color:var(--mut);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    .res{padding:2px 8px;border-radius:6px;font-weight:700;font-size:11px;color:#fff}
+    .res-2160p{background:#7c3aed}.res-1080p{background:#2563eb}.res-720p{background:#ea580c}.res-480p,.res-360p{background:#475569}
+    .pager{display:flex;justify-content:center;gap:8px;margin-top:16px}
+    .pager button{min-width:38px;height:38px;border-radius:8px;border:1px solid var(--border);background:var(--surface);cursor:pointer}
+    .pager button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+    footer{margin-top:40px;padding-top:24px;border-top:1px solid var(--border);color:var(--mut);font-size:13px}
+    .hide{display:none!important}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="brand" id="homeBtn">
+        <div class="logo">C</div>
+        <span id="brandName">CineLK</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="icon-btn hide" id="backBtn" aria-label="Back">←</button>
+        <button class="icon-btn" id="themeBtn" aria-label="Toggle theme">◐</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="homeView">
+      <div class="search-box">
+        <input id="qIn" class="search-in" placeholder="Search movies & TV series..." autocomplete="off" />
+        <button id="qGo" class="search-go" aria-label="Search">⌕</button>
+        <div id="sugRow" class="sugs hide"></div>
+        <div id="drop" class="drop hide"></div>
+      </div>
+      <div id="hero" class="hero hide"></div>
+      <div class="sec"><div class="sec-h"><h2>Latest Movies</h2><div class="navs"><button class="icon-btn" data-scr="mRow" data-dir="-1">‹</button><button class="icon-btn" data-scr="mRow" data-dir="1">›</button></div></div><div id="mRow" class="row"></div></div>
+      <div class="sec"><div class="sec-h"><h2>Latest Series</h2><div class="navs"><button class="icon-btn" data-scr="sRow" data-dir="-1">‹</button><button class="icon-btn" data-scr="sRow" data-dir="1">›</button></div></div><div id="sRow" class="row"></div></div>
+      <div class="sec"><div class="sec-h"><h2>This Week's Top Movies</h2><div class="navs"><button class="icon-btn" data-scr="tRow" data-dir="-1">‹</button><button class="icon-btn" data-scr="tRow" data-dir="1">›</button></div></div><div id="tRow" class="row"></div></div>
+    </section>
+
+    <section id="detailView" class="hide"></section>
+
+    <footer>
+      <strong id="footBrand" style="color:var(--fg);font-size:15px">CineLK</strong>
+      <p style="margin:6px 0 12px">Tap any file to receive it via Telegram bot with force-join check and auto-delete protection.</p>
+      <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+    </footer>
+  </main>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) { tg.ready(); tg.expand(); }
+
+    const $ = s => document.querySelector(s);
+    const fmtSize = b => { b = Number(b || 0); return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : Math.round(b / 1048576) + ' MB'; };
+    const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    let CFG = { brand: 'CineLK', botUsername: '' };
+    let CUR = null, FILTERS = { res:'', enc:'', qual:'', grp:'', page:1 };
+
+    $('#themeBtn').onclick = () => document.documentElement.classList.toggle('dark');
+    $('#homeBtn').onclick = showHome;
+    $('#backBtn').onclick = showHome;
+    document.querySelectorAll('[data-scr]').forEach(b => {
+      b.onclick = () => document.getElementById(b.dataset.scr).scrollBy({ left: Number(b.dataset.dir) * 420, behavior: 'smooth' });
+    });
+
+    function showHome() {
+      $('#detailView').classList.add('hide');
+      $('#homeView').classList.remove('hide');
+      $('#backBtn').classList.add('hide');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function openTelegramFile(tok, url) {
+      fetch('/api/track-click/' + encodeURIComponent(tok), { method: 'POST' }).catch(() => {});
+      if (tg && tg.openTelegramLink && url.startsWith('https://t.me/')) {
+        tg.openTelegramLink(url);
+      } else {
+        window.open(url, '_blank', 'noopener');
+      }
+    }
+
+    function renderRow(id, items) {
+      const el = document.getElementById(id);
+      if (!items || !items.length) { el.innerHTML = '<div style="color:var(--mut);font-size:13px">No items indexed yet.</div>'; return; }
+      el.innerHTML = items.map(x => `
+        <div class="card" data-mt="${esc(x.mediaType)}" data-id="${esc(x.id)}" data-title="${esc(x.title)}">
+          <div class="poster">${x.poster ? `<img src="${esc(x.poster)}" alt="${esc(x.title)}" loading="lazy">` : `<div style="height:100%;display:grid;place-items:center;padding:12px;text-align:center;color:var(--mut);font-size:13px">${esc(x.title)}</div>`}</div>
+          <div class="card-t">${esc(x.title)}</div>
+          <div class="card-y">${esc(x.year || x.resolution || '')}</div>
+        </div>`).join('');
+      el.querySelectorAll('.card').forEach(c => c.onclick = () => {
+        if (CFG.tmdbEnabled && /^\d+$/.test(c.dataset.id)) openDetail(c.dataset.mt, c.dataset.id);
+        else openLibraryTitle(c.dataset.title);
+      });
+    }
+
+    async function loadHome() {
+      CFG = await (await fetch('/api/config')).json();
+      $('#brandName').textContent = CFG.brand;
+      $('#footBrand').textContent = CFG.brand;
+      document.title = CFG.brand + ' WebApp';
+      const data = await (await fetch('/api/home')).json();
+      CFG.tmdbEnabled = data.tmdbEnabled;
+      if (data.featured) {
+        const f = data.featured;
+        const h = $('#hero');
+        h.classList.remove('hide');
+        h.innerHTML = `${f.backdrop ? `<img src="${esc(f.backdrop)}" alt="${esc(f.title)}">` : ''}
+          <div class="hero-in"><div class="meta">Now Popular · ${esc(f.year)}</div><h1>${esc(f.title)}</h1><p>${esc(f.overview)}</p></div>`;
+        h.onclick = () => openDetail(f.mediaType, f.id);
+      }
+      renderRow('mRow', data.latestMovies);
+      renderRow('sRow', data.latestSeries);
+      renderRow('tRow', data.topMovies);
+    }
+
+    let sTimer;
+    $('#qIn').oninput = () => {
+      clearTimeout(sTimer);
+      const q = $('#qIn').value.trim();
+      if (q.length < 2) { $('#drop').classList.add('hide'); $('#sugRow').classList.add('hide'); return; }
+      sTimer = setTimeout(() => doSearch(q), 280);
+    };
+    $('#qGo').onclick = () => { const q = $('#qIn').value.trim(); if (q.length >= 2) doSearch(q); };
+
+    async function doSearch(q) {
+      const data = await (await fetch('/api/search?q=' + encodeURIComponent(q))).json();
+      const sRow = $('#sugRow');
+      if (data.suggestions && data.suggestions.length > 1) {
+        sRow.classList.remove('hide');
+        sRow.innerHTML = data.suggestions.map(s => `<button class="sug">${esc(s)}</button>`).join('');
+        sRow.querySelectorAll('.sug').forEach(b => b.onclick = () => { $('#qIn').value = b.textContent; doSearch(b.textContent); });
+      } else { sRow.classList.add('hide'); }
+
+      const drop = $('#drop');
+      const items = data.results || [];
+      if (!items.length && !(data.libraryFiles || []).length) {
+        drop.innerHTML = '<div style="padding:14px;color:var(--mut);font-size:13px">No results found.</div>';
+        drop.classList.remove('hide');
+        return;
+      }
+      drop.classList.remove('hide');
+      if (items.length) {
+        drop.innerHTML = items.map(x => `
+          <div class="drop-item" data-mt="${esc(x.mediaType)}" data-id="${esc(x.id)}">
+            ${x.poster ? `<img src="${esc(x.poster)}" alt="${esc(x.title)}">` : `<img alt="" style="visibility:hidden">`}
+            <div><div style="font-weight:600;font-size:14px">${esc(x.title)}</div><div style="color:var(--mut);font-size:12px">${x.mediaType === 'tv' ? 'TV Show' : 'Movie'} (${esc(x.year || 'N/A')})</div></div>
+          </div>`).join('');
+        drop.querySelectorAll('.drop-item').forEach(el => el.onclick = () => {
+          drop.classList.add('hide');
+          openDetail(el.dataset.mt, el.dataset.id);
+        });
+      } else {
+        drop.innerHTML = `<div class="drop-item" id="openLibBtn"><div style="font-weight:600">Show ${data.libraryFiles.length} library files for "${esc(q)}"</div></div>`;
+        $('#openLibBtn').onclick = () => { drop.classList.add('hide'); openLibraryTitle(q); };
+      }
+    }
+
+    async function openLibraryTitle(title) {
+      const data = await (await fetch('/api/files?q=' + encodeURIComponent(title) + '&limit=100')).json();
+      CUR = { title, year:'', genres:[], overview:'', cast:[], files: data.files || [], facets: data.facets || {} };
+      FILTERS = { res:'', enc:'', qual:'', grp:'', page:1 };
+      renderDetail();
+    }
+
+    async function openDetail(mt, id) {
+      $('#homeView').classList.add('hide');
+      $('#detailView').classList.remove('hide');
+      $('#backBtn').classList.remove('hide');
+      $('#detailView').innerHTML = '<div style="padding:40px 0;color:var(--mut)">Loading details and matching files...</div>';
+      CUR = await (await fetch(`/api/title/${mt}/${id}`)).json();
+      FILTERS = { res:'', enc:'', qual:'', grp:'', page:1 };
+      renderDetail();
+    }
+
+    function renderDetail() {
+      $('#homeView').classList.add('hide');
+      $('#detailView').classList.remove('hide');
+      $('#backBtn').classList.remove('hide');
+      const d = CUR;
+      const meta = [d.certification, (d.genres || []).join(', '), d.runtime, d.language ? `(${d.language})` : ''].filter(Boolean).join(' · ');
+      const el = $('#detailView');
+      el.innerHTML = `
+        ${d.backdrop ? `<div class="detail-bg"><img src="${esc(d.backdrop)}" alt="${esc(d.title)}"></div>` : ''}
+        <h1 style="font-size:28px;margin-top:8px">${esc(d.title)}${d.year ? ` (${esc(d.year)})` : ''}</h1>
+        <p style="color:var(--mut);font-size:14px;margin:6px 0">${esc(meta)}</p>
+        ${d.trailerKey ? `<button class="trailer-btn" id="trBtn">▶ Play Trailer</button>` : ''}
+        ${d.rating ? `<p style="font-size:14px;margin:6px 0">★ <strong>${d.rating}/10</strong> TMDB</p>` : ''}
+        ${d.overview ? `<h2 style="font-size:18px;margin:16px 0 6px">Overview</h2><p style="color:var(--mut);font-size:14px;max-width:740px">${esc(d.overview)}</p>` : ''}
+        ${(d.cast || []).length ? `<h2 style="font-size:18px;margin:20px 0 8px">Cast</h2><div class="cast-row">${d.cast.map(c => `<div class="cast">${c.profile ? `<img src="${esc(c.profile)}" alt="${esc(c.name)}">` : `<div style="width:92px;height:122px;border-radius:10px;background:var(--surface2)"></div>`}<div style="font-size:12px;font-weight:600;margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.name)}</div><div style="font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.character)}</div></div>`).join('')}</div>` : ''}
+        <div id="filesWrap" style="margin-top:26px"></div>
+      `;
+      if (d.trailerKey && $('#trBtn')) {
+        $('#trBtn').onclick = () => window.open('https://www.youtube.com/watch?v=' + d.trailerKey, '_blank', 'noopener');
+      }
+      renderFiles();
+    }
+
+    function renderFiles() {
+      const all = CUR.files || [];
+      const f = CUR.facets || {};
+      const filtered = all.filter(x =>
+        (!FILTERS.res || x.resolution === FILTERS.res) &&
+        (!FILTERS.enc || x.encoding === FILTERS.enc) &&
+        (!FILTERS.qual || x.quality_type === FILTERS.qual) &&
+        (!FILTERS.grp || x.encoder === FILTERS.grp)
+      );
+      const PER = 6, pages = Math.max(1, Math.ceil(filtered.length / PER));
+      if (FILTERS.page > pages) FILTERS.page = 1;
+      const chunk = filtered.slice((FILTERS.page - 1) * PER, FILTERS.page * PER);
+      const opts = (arr, cur, label) => `<option value="">${label}</option>` + (arr || []).map(v => `<option value="${esc(v)}" ${cur===v?'selected':''}>${esc(v)}</option>`).join('');
+
+      const w = $('#filesWrap');
+      w.innerHTML = `
+        <h2 style="font-size:20px">There are ${filtered.length} available files.</h2>
+        <div class="filters">
+          <select id="fRes">${opts(f.resolutions, FILTERS.res, 'All Resolutions')}</select>
+          <select id="fEnc">${opts(f.encodings, FILTERS.enc, 'All Encodings')}</select>
+          <select id="fQual">${opts(f.qualityTypes, FILTERS.qual, 'All Quality Types')}</select>
+          <select id="fGrp">${opts(f.encoders, FILTERS.grp, 'All Encoders')}</select>
+        </div>
+        ${chunk.map(x => `
+          <div class="file" data-tok="${esc(x.id)}" data-url="${esc(x.telegramUrl)}">
+            <div class="f-ico">🎞</div>
+            <div style="flex:1;min-width:0">
+              <div class="f-name">${esc(x.name)}</div>
+              <div class="f-meta">
+                <span>Size: <strong style="color:var(--fg)">${fmtSize(x.size)}</strong></span>
+                <span>↓ ${x.downloads || 0}</span>
+                ${x.resolution && x.resolution !== 'Unknown' ? `<span class="res res-${esc(x.resolution)}">${esc(x.resolution)}</span>` : ''}
+                ${x.quality_type && x.quality_type !== 'Other' ? `<span>${esc(x.quality_type)}</span>` : ''}
+                ${x.language ? `<span>${esc(x.language)}</span>` : ''}
+              </div>
+            </div>
+          </div>`).join('') || '<div style="color:var(--mut);padding:16px 0">No files match these filters.</div>'}
+        ${pages > 1 ? `<div class="pager">${Array.from({length:pages},(_,i)=>`<button data-p="${i+1}" class="${FILTERS.page===i+1?'on':''}">${i+1}</button>`).join('')}</div>` : ''}
+      `;
+      $('#fRes').onchange = e => { FILTERS.res = e.target.value; FILTERS.page = 1; renderFiles(); };
+      $('#fEnc').onchange = e => { FILTERS.enc = e.target.value; FILTERS.page = 1; renderFiles(); };
+      $('#fQual').onchange = e => { FILTERS.qual = e.target.value; FILTERS.page = 1; renderFiles(); };
+      $('#fGrp').onchange = e => { FILTERS.grp = e.target.value; FILTERS.page = 1; renderFiles(); };
+      w.querySelectorAll('.file').forEach(el => el.onclick = () => openTelegramFile(el.dataset.tok, el.dataset.url));
+      w.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { FILTERS.page = Number(b.dataset.p); renderFiles(); });
+    }
+
+    loadHome();
+  </script>
+</body>
+</html>
