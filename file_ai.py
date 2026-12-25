@@ -52,8 +52,8 @@ _QUALITY_PATTERNS = [
 ]
 
 _LANGUAGES = [
-    ("Dual Audio", re.compile(r"\bdual[\s.\-]?audio\b", re.I)),
-    ("Multi Audio", re.compile(r"\bmulti[\s.\-]?audio\b", re.I)),
+    ("Dual Audio", re.compile(r"\bdual[\s.\-]?au(?:d(?:io)?)?\b", re.I)),
+    ("Multi Audio", re.compile(r"\bmulti[\s.\-]?au(?:d(?:io)?)?\b", re.I)),
     ("English", re.compile(r"\b(?:english|eng)\b", re.I)),
     ("Malayalam", re.compile(r"\b(?:malayalam|mal)\b", re.I)),
     ("Tamil", re.compile(r"\b(?:tamil|tam)\b", re.I)),
@@ -239,64 +239,97 @@ def _significant_tokens(norm_title: str):
     return toks or norm_title.split()
 
 
+_SEQUEL_NUM_RE = re.compile(r"^(?:[2-9]|1\d|ii|iii|iv|v|vi|part)$")
+
+
 def score_match(file_doc: dict, variants: list, target_year: str = "") -> float:
     """Return 0..1 similarity score between an indexed file and target TMDB title variants."""
     f_raw = file_doc.get("title") or normalize_text(file_doc.get("name", ""))
     f_base = file_doc.get("base") or f_raw
-    f_clean = file_doc.get("clean_title") or re.sub(r"\b(?:19|20)\d{2}\b", "", f_base).strip()
-    f_year = str(file_doc.get("year") or "")
+    f_clean = normalize_text(file_doc.get("clean_title") or re.sub(r"\b(?:19|20)\d{2}\b", "", f_base))
+    f_year = str(file_doc.get("year") or "").strip()
     if not f_year:
         ym = _YEAR_RE.search(f_raw)
         if ym:
             f_year = ym.group(1)
 
-    f_tokens = set(f_clean.split()) | set(f_raw.split())
+    # Hard year gate: never show a movie from a clearly different year (e.g. 2015 vs 2026)
+    target_year = str(target_year or "").strip()
+    if target_year and f_year:
+        try:
+            if abs(int(target_year) - int(f_year)) >= 2:
+                return 0.0
+        except ValueError:
+            pass
+
+    f_clean_tokens = [re.sub(r"[^a-z0-9]", "", t) for t in f_clean.split() if t]
+    f_clean_set = set(f_clean_tokens)
     f_compact = collapse_text(f_clean)
     f_raw_compact = collapse_text(f_raw)
+    f_nums = {t for t in f_clean_tokens if _SEQUEL_NUM_RE.match(t)}
 
     best = 0.0
     for v in variants:
-        v_tokens = _significant_tokens(v)
+        v_tokens = [re.sub(r"[^a-z0-9]", "", t) for t in _significant_tokens(v) if t]
         v_compact = collapse_text(v)
         if not v_compact:
             continue
 
+        # Sequel number guard (e.g. "Iron Man 2" must not match "Iron Man 3")
+        v_nums = {t for t in v_tokens if _SEQUEL_NUM_RE.match(t)}
+        if v_nums != f_nums and any(n not in f_nums for n in v_nums):
+            continue
+
         # Exact compact match (handles "Spider-Man" == "Spiderman" == "Spider.Man")
         if f_compact == v_compact:
-            s = 0.98
-        elif v_compact in f_raw_compact:
-            # Guard short titles (e.g. "Up", "It") from substring false positives
-            if len(v_compact) >= 5 or all(t in f_tokens for t in v_tokens):
-                s = 0.91
+            s = 0.99
+        elif (
+            len(v_compact) >= 5
+            and f_raw_compact.startswith(v_compact)
+            and (len(f_compact) <= len(v_compact) + 2 or len(v_tokens) >= 2)
+        ):
+            s = 0.95
+        elif len(v_compact) >= 7 and v_compact in f_raw_compact:
+            s = 0.92
+        elif len(v_tokens) >= 2:
+            # Multi-word titles MUST match almost every significant token — prevents
+            # "Avengers: Age of Ultron" matching "Avengers: Doomsday"!
+            hits = sum(1 for t in v_tokens if t in f_clean_set or t in f_compact)
+            recall = hits / len(v_tokens)
+            missing = len(v_tokens) - hits
+            if recall >= 0.85 or (len(v_tokens) >= 3 and missing == 0):
+                extra = max(0, len(f_clean_tokens) - len(v_tokens))
+                s = max(0.0, 0.92 - extra * 0.04)
+            elif len(v_tokens) >= 4 and recall >= 0.75:
+                s = 0.80
             else:
-                s = 0.55
+                s = 0.0
         else:
-            hit = sum(1 for t in v_tokens if t in f_tokens)
-            overlap = hit / max(len(v_tokens), 1)
-            seq = max(
-                difflib.SequenceMatcher(None, v, f_clean).ratio(),
-                difflib.SequenceMatcher(None, v_compact, f_compact).ratio(),
-                difflib.SequenceMatcher(None, v, f_raw[:len(v) + 6]).ratio(),
-            )
-            s = max(overlap * 0.92, seq)
-            if overlap == 1.0:
-                s = max(s, 0.93)
+            # Single-word title (e.g. "Ramayana", "Predators")
+            word = v_tokens[0]
+            if word in f_clean_set and (f_clean_tokens[:1] == [word] or len(f_clean_tokens) <= 3):
+                s = 0.97 if len(f_clean_tokens) == 1 else 0.88
+            else:
+                s = 0.0
 
         if s > best:
             best = s
 
-    # Year weighting so remakes stay properly separated
+    if best == 0.0:
+        return 0.0
+
+    # Year fine-tuning
     if target_year and f_year:
         try:
             diff = abs(int(target_year) - int(f_year))
             if diff == 0:
-                best = min(1.0, best + 0.08)
+                best = min(1.0, best + 0.05)
             elif diff == 1:
-                best = min(1.0, best + 0.02)
-            elif diff >= 2:
-                best -= 0.25
+                best = max(0.0, best - 0.02)
         except ValueError:
             pass
+    elif target_year and not f_year and best < 0.92:
+        best -= 0.10
 
     return best
 
@@ -309,11 +342,13 @@ async def _ai_filter_candidates(query: str, target_year: str, candidates: list):
     listing = "\n".join(f"{i}: {c['name']}" for i, c in enumerate(sample))
     prompt = (
         f'Target title: "{query}"' + (f" ({target_year})" if target_year else "") + "\n"
-        "Select EVERY index from the file list below that belongs to this exact movie or TV series "
-        "(include all resolutions, languages, encoders, and episodes if it is a series; exclude remakes "
-        "from a clearly different year or unrelated titles).\n"
+        "Select ONLY the indices from the file list below that belong to this EXACT movie or TV series.\n"
+        "STRICT RULES:\n"
+        "- Include all resolutions, languages, encoders, and episodes of this exact title.\n"
+        "- NEVER include a different movie in the same franchise (e.g. do NOT match Age of Ultron for Doomsday).\n"
+        "- NEVER include a release from a clearly different year (diff >= 2 years).\n"
         f"{listing}\n\n"
-        'Return ONLY a JSON array of integer indices, e.g. [0, 2, 5]. Return [] if none match.'
+        "Return ONLY a JSON array of integer indices, e.g. [0, 2, 5]. Return [] if none match."
     )
     try:
         async with aiohttp.ClientSession() as session:
@@ -352,9 +387,8 @@ async def _ai_filter_candidates(query: str, target_year: str, candidates: list):
             if not m:
                 return None
             idxs = json.loads(m.group(0))
-            keep = set(i for i in idxs if isinstance(i, int) and 0 <= i < len(sample))
-            if not keep:
-                return None
+            keep = {i for i in idxs if isinstance(i, int) and 0 <= i < len(sample)}
+            # Honor explicit [] from AI (all candidates rejected)
             return [sample[i] for i in sorted(keep)] + candidates[80:]
     except Exception:
         return None
@@ -391,12 +425,12 @@ async def match_files(
     max_results: int = 300,
     use_ai: bool = True,
 ):
-    """Fetch ALL MongoDB files matching a TMDB title using multi-strategy fuzzy + optional AI."""
+    """Fetch ALL MongoDB files matching a TMDB title using strict year + token + optional AI."""
     variants = build_title_variants(title, original_title, alt_titles)
     if not variants:
         return [], compute_facets([])
 
-    # Build broad OR query across the longest significant token from each variant
+    # Build OR query across the most distinctive (longest) tokens from each variant
     or_clauses = []
     seen_toks = set()
     for v in variants:
@@ -408,8 +442,7 @@ async def match_files(
         compact = collapse_text(v)
         if len(compact) >= 5 and compact not in seen_toks:
             seen_toks.add(compact)
-            # Also match hyphen-free / dot-free filenames
-            fuzzy_pat = r"[._\-\s]*".join(re.escape(ch) for ch in compact[:10])
+            fuzzy_pat = r"[._\-\s]*".join(re.escape(ch) for ch in compact[:12])
             or_clauses.append({"title": {"$regex": fuzzy_pat, "$options": "i"}})
 
     if not or_clauses:
@@ -423,13 +456,12 @@ async def match_files(
     async for doc in cursor:
         meta = parse_file_meta(doc.get("name", ""))
         merged = {**meta, **doc}
-        # Re-fill missing parsed fields for older indexed documents
         for k, v in meta.items():
             if merged.get(k) in (None, "", "Unknown") and v not in (None, "", "Unknown"):
                 merged[k] = v
 
         sc = score_match(merged, variants, str(year or ""))
-        if sc < 0.56:
+        if sc < 0.78:
             continue
 
         dedupe_key = (merged.get("title", ""), merged.get("size", 0))
@@ -457,10 +489,9 @@ async def match_files(
             "score": round(sc, 3),
         }
         scored.append(item)
-        if 0.56 <= sc < 0.85:
+        if 0.78 <= sc < 0.90:
             ambiguous.append(item)
 
-    # Sort best match first, then downloads desc, then size desc
     scored.sort(key=lambda x: (-x["score"], -x["downloads"], -x["size"]))
 
     # Optional AI pass only when ambiguous matches exist

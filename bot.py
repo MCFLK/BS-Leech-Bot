@@ -460,7 +460,12 @@ async def leech(_, m):
             TASKS.pop(tid, None)
 
 
-async def health(_):
+async def health(request):
+    accept = (request.headers.get("Accept") or "").lower()
+    ua = (request.headers.get("User-Agent") or "").lower()
+    is_probe = any(k in ua for k in ("kube", "health", "uptime", "curl", "wget", "go-http", "python"))
+    if "text/html" in accept and not is_probe:
+        return await webapp.handle_app(request)
     return web.Response(text="OK")
 
 
@@ -483,6 +488,7 @@ async def main():
 
     web_app = web.Application()
     web_app.router.add_get("/", health)
+    web_app.router.add_get("/health", lambda _: web.Response(text="OK"))
     filelink.register(app, web_app, authorized)
     convert.register(app, authorized, QUEUE, DL_DIR)
     filesearch.register(app, authorized)
@@ -492,8 +498,12 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8000))).start()
     print("Bot + WebApp started")
-    await idle()
-    await app.stop()
+    try:
+        await idle()
+    finally:
+        await filesearch.shutdown()
+        await runner.cleanup()
+        await app.stop()
 
 
 if __name__ == "__main__":

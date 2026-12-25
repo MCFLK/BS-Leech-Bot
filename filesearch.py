@@ -40,7 +40,13 @@ import pyrogram.errors as perr
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BIN_CHANNEL = int(os.environ.get("BIN_CHANNEL", "0"))
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
-WEBAPP_URL = (os.environ.get("WEBAPP_URL", "") or (f"{BASE_URL}/app" if BASE_URL.startswith("https") else "")).rstrip("/")
+_raw_webapp = (os.environ.get("WEBAPP_URL", "") or (f"{BASE_URL}/app" if BASE_URL.startswith("https") else "")).strip().rstrip("/")
+if _raw_webapp.startswith("https"):
+    from urllib.parse import urlparse as _urlparse
+    _parsed = _urlparse(_raw_webapp)
+    if not _parsed.path or _parsed.path == "/":
+        _raw_webapp = _raw_webapp + "/app"
+WEBAPP_URL = _raw_webapp
 SET_MENU_BUTTON = os.environ.get("SET_MENU_BUTTON", "1") == "1"
 
 MONGO_URI = os.environ.get("MONGO_URI", "")
@@ -62,15 +68,17 @@ def _ids(*names):
 
 ADMINS = _ids("OWNER_ID", "OWNER_IDS")
 INDEX_RAM_PCT = int(os.environ.get("INDEX_RAM_PCT", "50"))
-INDEX_BATCH = int(os.environ.get("INDEX_BATCH", "100"))
-INDEX_PAUSE = float(os.environ.get("INDEX_PAUSE", "0.3"))
+INDEX_BATCH = int(os.environ.get("INDEX_BATCH", "50"))
+INDEX_PAUSE = float(os.environ.get("INDEX_PAUSE", "2.0"))
 BRAND = os.environ.get("BRAND", "CineLK")
 UPDATES_URL = os.environ.get("UPDATES_URL", "")
-SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "30"))
+SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "180"))
 DELETE_AFTER = int(os.environ.get("DELETE_AFTER", "120"))                 # delivered files (2 min)
 RESULTS_DELETE_AFTER = int(os.environ.get("RESULTS_DELETE_AFTER", "1200")) # movie search pages (20 min)
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "10"))
 MAX_RESULTS = 500
+_BG_TASKS = []
+_STOPPING = False
 
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5")
@@ -355,9 +363,19 @@ async def set_hint(chat, mid):
         await DB.meta.update_one({"_id": scan_key(chat)}, {"$max": {"hint": mid}}, upsert=True)
 
 
+def _is_closed_err(err):
+    msg = str(err or "").lower()
+    return ("tcptransport" in msg or "handler is closed" in msg
+            or "client has not been started" in msg or "connection lost" in msg)
+
+
 async def sync_channel(chat=None, progress=None, full=False):
     chat = chat or BIN_CHANNEL
+    if _STOPPING or not getattr(APP, "is_connected", True):
+        return 0
     async with _sync_lock:
+        if _STOPPING or not getattr(APP, "is_connected", True):
+            return 0
         meta = await DB.meta.find_one({"_id": scan_key(chat)}) or {}
         last = 0 if full else meta.get("last", 0)
         max_empty = max(3, 600 // INDEX_BATCH) if last == 0 else 1
@@ -366,19 +384,33 @@ async def sync_channel(chat=None, progress=None, full=False):
         budget = ram_budget()
         try:
             await APP.get_chat(chat)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            if _STOPPING or _is_closed_err(e):
+                return 0
             raise RuntimeError(
                 f"cannot open channel {chat} ({e}). Make sure the bot is an admin there; for the main channel "
                 "forward any file from it to the bot in PM (or post a new file) - the bot remembers it afterwards.")
-        while True:
+        while not _STOPPING and getattr(APP, "is_connected", True):
             await ram_guard(budget)
             batch = INDEX_BATCH if ram_used() < budget * 0.8 else max(25, INDEX_BATCH // 4)
             ids = list(range(cur, cur + batch))
             try:
                 msgs = await APP.get_messages(chat, ids)
+            except asyncio.CancelledError:
+                raise
             except FloodWait as e:
-                await asyncio.sleep(e.value + 1)
+                wait_s = min(int(getattr(e, "value", 5)) + 5, 90)
+                print(f"[sync] FloodWait {e.value}s on {chat}; backing off {wait_s}s")
+                await asyncio.sleep(wait_s)
+                if getattr(e, "value", 0) >= 20 and not full:
+                    break
                 continue
+            except Exception as e:
+                if _STOPPING or _is_closed_err(e):
+                    return found
+                raise
             ops, present = [], 0
             for msg in msgs:
                 if not msg or msg.empty:
@@ -409,7 +441,8 @@ async def sync_channel(chat=None, progress=None, full=False):
             if progress:
                 await progress(top, found)
             await asyncio.sleep(INDEX_PAUSE)
-        await DB.meta.update_one({"_id": scan_key(chat)}, {"$set": {"last": top}}, upsert=True)
+        if not _STOPPING:
+            await DB.meta.update_one({"_id": scan_key(chat)}, {"$set": {"last": top}}, upsert=True)
         if found:
             _catalog["t"] = 0
         gc.collect()
@@ -417,22 +450,33 @@ async def sync_channel(chat=None, progress=None, full=False):
 
 
 async def auto_sync():
-    await asyncio.sleep(5)
-    while True:
-        wait = SYNC_EVERY
-        for chat in list(CHANNELS):
+    try:
+        await asyncio.sleep(10)
+        while not _STOPPING:
+            if not getattr(APP, "is_connected", True):
+                break
+            wait = SYNC_EVERY
+            for chat in list(CHANNELS):
+                if _STOPPING or not getattr(APP, "is_connected", True):
+                    return
+                try:
+                    n = await sync_channel(chat)
+                    if n:
+                        print(f"[sync] {chat}: indexed {n} files")
+                except asyncio.CancelledError:
+                    return
+                except Exception as e:
+                    if _STOPPING or _is_closed_err(e):
+                        return
+                    print("[sync]", e)
+                    wait = max(SYNC_EVERY, 180)
             try:
-                n = await sync_channel(chat)
-                if n:
-                    print(f"[sync] {chat}: indexed {n} files")
-            except Exception as e:
-                print("[sync]", e)
-                wait = max(SYNC_EVERY, 120)
-        try:
-            await asyncio.wait_for(_wake.wait(), wait)
-        except asyncio.TimeoutError:
-            pass
-        _wake.clear()
+                await asyncio.wait_for(_wake.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
+            _wake.clear()
+    except asyncio.CancelledError:
+        return
 
 
 async def on_channel_post(_, m):
@@ -713,10 +757,20 @@ async def missing_channels(uid):
             mem = await APP.get_chat_member(ch, uid)
             if mem.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
                 missing.append(ch)
+            elif mem.status == ChatMemberStatus.RESTRICTED and getattr(mem, "is_member", True) is False:
+                missing.append(ch)
         except UserNotParticipant:
             missing.append(ch)
         except Exception as e:
-            print(f"[force-join] check failed for {ch}: {e}")
+            # Fallback to Bot API getChatMember (works with raw -100... IDs without MTProto peer cache)
+            r = await bot_api("getChatMember", chat_id=ch, user_id=uid)
+            if r.get("ok"):
+                res = r.get("result") or {}
+                st = (res.get("status") or "").lower()
+                if st in ("left", "kicked") or (st == "restricted" and not res.get("is_member", True)):
+                    missing.append(ch)
+            else:
+                print(f"[force-join] check failed for {ch}: {e} | bot_api: {r.get('description')}")
     return missing
 
 
@@ -763,9 +817,25 @@ async def _deliver(m):
         mins = max(1, round(DELETE_AFTER / 60))
         caption = (f"🎬 {pretty(doc['name'])}\n📦 {hsize(doc['size'])}\n\n"
                    f"⏳ Deleted in {mins} min - forward or save it now.")
-        r = await api_styled(
-            "copyMessage", chat_id=m.chat.id, from_chat_id=chat, message_id=mid, caption=caption[:1000],
-            reply_markup={"inline_keyboard": [[btn("🔗 Generate Links", callback_data=f"fl:{tok}", style="primary")]]})
+        r = None
+        for attempt in range(2):
+            r = await api_styled(
+                "copyMessage", chat_id=m.chat.id, from_chat_id=chat, message_id=mid, caption=caption[:1000],
+                reply_markup={"inline_keyboard": [[btn("🔗 Generate Links", callback_data=f"fl:{tok}", style="primary")]]})
+            if r.get("ok"):
+                break
+            desc = (r.get("description") or "").lower()
+            is_429 = r.get("error_code") == 429 or "too many requests" in desc or "retry after" in desc
+            if is_429 and attempt == 0:
+                retry_after = (r.get("parameters") or {}).get("retry_after")
+                if retry_after is None:
+                    mm = re.search(r"retry after\s+(\d+)", desc)
+                    retry_after = int(mm.group(1)) if mm else 5
+                if int(retry_after) <= 35:
+                    print(f"[deliver] rate limited, waiting {retry_after}s before retry")
+                    await asyncio.sleep(int(retry_after) + 1)
+                    continue
+            break
         if not r.get("ok"):
             desc = r.get("description", "copyMessage failed")
             if "not found" in desc.lower():
@@ -1244,17 +1314,28 @@ async def _admin_cb(q, parts):
 
 
 async def sweeper():
-    while True:
-        try:
-            async for job in DB.deletes.find({"at": {"$lte": time.time()}}).limit(50):
-                try:
-                    await APP.delete_messages(job["chat_id"], job["ids"])
-                except Exception:
-                    pass
-                await DB.deletes.delete_one({"_id": job["_id"]})
-        except Exception as e:
-            print("[sweeper]", e)
-        await asyncio.sleep(10)
+    try:
+        while not _STOPPING:
+            if not getattr(APP, "is_connected", True):
+                break
+            try:
+                async for job in DB.deletes.find({"at": {"$lte": time.time()}}).limit(50):
+                    if _STOPPING:
+                        return
+                    try:
+                        await APP.delete_messages(job["chat_id"], job["ids"])
+                    except Exception:
+                        pass
+                    await DB.deletes.delete_one({"_id": job["_id"]})
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                if _STOPPING or _is_closed_err(e):
+                    return
+                print("[sweeper]", e)
+            await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        return
 
 
 # ───────────────────────── setup ─────────────────────────
@@ -1342,7 +1423,23 @@ async def prepare(app):
             "web_app": {"url": WEBAPP_URL},
         })
 
-    asyncio.create_task(sweeper())
-    asyncio.create_task(auto_sync())
+    _BG_TASKS.clear()
+    _BG_TASKS.append(asyncio.create_task(sweeper()))
+    _BG_TASKS.append(asyncio.create_task(auto_sync()))
     print(f"[filesearch] ready as @{BOT_USERNAME}, force-join: {len(FORCE_SUB)}, "
           f"results auto-delete: {RESULTS_DELETE_AFTER}s, webapp: {WEBAPP_URL or 'off'}")
+
+
+async def shutdown():
+    global _STOPPING, _http
+    _STOPPING = True
+    _wake.set()
+    for t in list(_BG_TASKS):
+        if not t.done():
+            t.cancel()
+    if _BG_TASKS:
+        await asyncio.gather(*_BG_TASKS, return_exceptions=True)
+    _BG_TASKS.clear()
+    if _http is not None and not _http.closed:
+        await _http.close()
+        _http = None
